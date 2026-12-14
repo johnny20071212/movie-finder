@@ -14,7 +14,7 @@ app = Flask(__name__)
 # 1. API 與外部串流連結設定
 # ==========================================
 TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "23006828f109f93ed556370cca07abe7")
-GIMY_DOMAIN = "https://gimy.ai"  # 若劇迷網域變更，直接修改此處網址即可
+GIMY_DOMAIN = "https://gimy.tv"  # 若劇迷網域變更，直接修改此處網址即可
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 IMG_BASE = "https://image.tmdb.org/t/p/w500"
