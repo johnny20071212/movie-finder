@@ -1,0 +1,1182 @@
+import os
+import re
+import sqlite3
+from datetime import date, datetime
+from urllib.parse import quote
+
+import requests
+from bs4 import BeautifulSoup
+from flask import Flask, render_template_string, request
+
+app = Flask(__name__)
+
+# ==========================================
+# 1. API 設定（Render 可在 Environment Variables 設定 TMDB_API_KEY）
+# ==========================================
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "23006828f109f93ed556370cca07abe7")
+TMDB_BASE = "https://api.themoviedb.org/3"
+IMG_BASE = "https://image.tmdb.org/t/p/w500"
+BACKDROP_BASE = "https://image.tmdb.org/t/p/original"
+DB_PATH = "movies.db"
+
+HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) "
+        "AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1"
+    )
+}
+
+# 台灣繁體中文電影類型對照表（修正 TMDB 預設回傳簡體字的問題）
+ZH_TW_GENRE_MAP = {
+    28: "動作",
+    12: "冒險",
+    16: "動畫",
+    35: "喜劇",
+    80: "犯罪",
+    99: "紀錄",
+    18: "劇情",
+    10751: "家庭",
+    14: "奇幻",
+    36: "歷史",
+    27: "恐怖",
+    10402: "音樂",
+    9648: "懸疑",
+    10749: "愛情",
+    878: "科幻",
+    10770: "電視電影",
+    53: "驚悚",
+    10752: "戰爭",
+    37: "西部",
+}
+
+
+# ==========================================
+# 2. SQLite 資料庫初始化與快取功能
+# ==========================================
+def init_db():
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS search_history (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            query TEXT NOT NULL,
+            searched_at TEXT NOT NULL
+        )
+        """
+    )
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS review_cache (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            movie_title TEXT NOT NULL,
+            source TEXT NOT NULL,
+            title TEXT NOT NULL,
+            snippet TEXT,
+            url TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+
+def save_search_history(query: str):
+    if not query or not query.strip():
+        return
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("DELETE FROM search_history WHERE query = ?", (query.strip(),))
+    c.execute(
+        "INSERT INTO search_history (query, searched_at) VALUES (?, ?)",
+        (query.strip(), datetime.now().strftime("%Y-%m-%d %H:%M")),
+    )
+    conn.commit()
+    conn.close()
+
+
+def get_recent_searches(limit: int = 8):
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT query FROM search_history ORDER BY id DESC LIMIT ?", (limit,))
+    rows = [r[0] for r in c.fetchall()]
+    conn.close()
+    return rows
+
+
+# ==========================================
+# 3. 台灣電影網站爬蟲模組（開眼 / 電影神搜 / 雀雀看電影）
+# ==========================================
+def crawl_atmovies_now_playing():
+    """爬取開眼電影網台灣院線現正熱映片單"""
+    url = "http://www.atmovies.com.tw/movie/now/"
+    titles = []
+    try:
+        resp = requests.get(url, headers=HEADERS, timeout=6)
+        resp.encoding = "utf-8"
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for a in soup.select("ul.filmListAll li a, .filmtitle a"):
+            name = re.sub(r"\s+", " ", a.get_text(strip=True))
+            if name and len(name) >= 2 and name not in titles:
+                titles.append(name)
+            if len(titles) >= 20:
+                break
+    except Exception:
+        pass
+    return titles
+
+
+def crawl_agentm_reviews(movie_title: str):
+    """爬取【電影神搜】相關影評與專題文章"""
+    results = []
+    try:
+        search_url = f"https://news.agentm.tw/?s={quote(movie_title)}"
+        resp = requests.get(search_url, headers=HEADERS, timeout=6)
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for article in soup.select("article")[:4]:
+            link_tag = article.select_one("h2 a, h3 a, .entry-title a")
+            if not link_tag:
+                continue
+            title = link_tag.get_text(strip=True)
+            href = link_tag.get("href", "")
+            excerpt_tag = article.select_one(".entry-summary, .entry-content, p")
+            snippet = (
+                excerpt_tag.get_text(strip=True)[:110] + "..."
+                if excerpt_tag
+                else "點擊閱讀電影神搜完整影評解析。"
+            )
+            if title and href:
+                results.append(
+                    {
+                        "source": "電影神搜",
+                        "title": title,
+                        "snippet": snippet,
+                        "url": href,
+                    }
+                )
+    except Exception:
+        pass
+    return results
+
+
+def crawl_cheercuu_reviews(movie_title: str):
+    """爬取【雀雀看電影】影評文章"""
+    results = []
+    try:
+        search_url = f"https://cheercuu.com/?s={quote(movie_title)}"
+        resp = requests.get(search_url, headers=HEADERS, timeout=6)
+        soup = BeautifulSoup(resp.text, "html.parser")
+        for article in soup.select("article")[:4]:
+            link_tag = article.select_one("h2 a, h3 a, .entry-title a")
+            if not link_tag:
+                continue
+            title = link_tag.get_text(strip=True)
+            href = link_tag.get("href", "")
+            excerpt_tag = article.select_one(".entry-summary, .entry-content, p")
+            snippet = (
+                excerpt_tag.get_text(strip=True)[:110] + "..."
+                if excerpt_tag
+                else "點擊閱讀雀雀看電影深度影評。"
+            )
+            if title and href:
+                results.append(
+                    {
+                        "source": "雀雀看電影",
+                        "title": title,
+                        "snippet": snippet,
+                        "url": href,
+                    }
+                )
+    except Exception:
+        pass
+    return results
+
+
+def get_taiwan_media_reviews(movie_title: str):
+    """優先讀取 SQLite 快取，若無則即時啟動雙站爬蟲並寫入資料庫"""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT source, title, snippet, url FROM review_cache WHERE movie_title = ?",
+        (movie_title,),
+    )
+    cached = c.fetchall()
+    if cached:
+        conn.close()
+        return [
+            {"source": r[0], "title": r[1], "snippet": r[2], "url": r[3]}
+            for r in cached
+        ]
+
+    crawled = crawl_agentm_reviews(movie_title) + crawl_cheercuu_reviews(movie_title)
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    for item in crawled:
+        c.execute(
+            """
+            INSERT INTO review_cache (movie_title, source, title, snippet, url, created_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                movie_title,
+                item["source"],
+                item["title"],
+                item["snippet"],
+                item["url"],
+                now_str,
+            ),
+        )
+    conn.commit()
+    conn.close()
+    return crawled
+
+
+# ==========================================
+# 4. TMDB API 資料擷取與已上映過濾器
+# ==========================================
+def tmdb_get(endpoint: str, params=None):
+    if not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY:
+        return {}
+    query_params = {"api_key": TMDB_API_KEY, "language": "zh-TW"}
+    if params:
+        query_params.update(params)
+    try:
+        resp = requests.get(f"{TMDB_BASE}{endpoint}", params=query_params, timeout=8)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return {}
+
+
+def format_movies(raw_list, only_released=True):
+    """格式化電影資料，並過濾掉尚未正式上映的電影"""
+    today_str = date.today().isoformat()
+    cleaned = []
+    seen_ids = set()
+    for m in raw_list:
+        mid = m.get("id")
+        poster = m.get("poster_path")
+        rel_date = m.get("release_date", "")
+        if not mid or mid in seen_ids or not poster:
+            continue
+        if only_released:
+            if not rel_date or rel_date > today_str:
+                continue
+        seen_ids.add(mid)
+        cleaned.append(
+            {
+                "id": mid,
+                "title": m.get("title") or m.get("original_title", "未命名電影"),
+                "overview": m.get("overview")
+                or "暫無中文劇情簡介，點擊查看詳細影評與串流資訊。",
+                "poster": f"{IMG_BASE}{poster}",
+                "backdrop": (
+                    f"{BACKDROP_BASE}{m['backdrop_path']}"
+                    if m.get("backdrop_path")
+                    else f"{IMG_BASE}{poster}"
+                ),
+                "rating": round(float(m.get("vote_average", 0)), 1),
+                "release_date": rel_date or "上映日期未知",
+                "year": rel_date[:4] if len(rel_date) >= 4 else "",
+            }
+        )
+    return cleaned
+
+
+def get_genres():
+    """取得電影類型並強制轉換為台灣繁體中文"""
+    data = tmdb_get("/genre/movie/list")
+    raw_genres = data.get("genres", [])
+    if not raw_genres:
+        return [{"id": gid, "name": name} for gid, name in ZH_TW_GENRE_MAP.items()]
+
+    result = []
+    for g in raw_genres:
+        gid = g.get("id")
+        tw_name = ZH_TW_GENRE_MAP.get(gid, g.get("name", ""))
+        result.append({"id": gid, "name": tw_name})
+    return result
+
+
+def get_home_data():
+    today_str = date.today().isoformat()
+
+    # 1. 台灣院線現正熱映（嚴格過濾未上映）
+    now_playing_raw = tmdb_get(
+        "/movie/now_playing", {"region": "TW", "page": 1}
+    ).get("results", [])
+    now_playing = format_movies(now_playing_raw, only_released=True)
+
+    # 2. 台灣合法串流平台熱門電影（已上映且在台灣串流上架）
+    streaming_raw = tmdb_get(
+        "/discover/movie",
+        {
+            "watch_region": "TW",
+            "with_watch_monetization_types": "flatrate",
+            "release_date.lte": today_str,
+            "sort_by": "popularity.desc",
+            "page": 1,
+        },
+    ).get("results", [])
+    streaming_movies = format_movies(streaming_raw, only_released=True)
+
+    # 3. 影迷高分口碑精選（已上映且評分人數充足）
+    top_rated_raw = tmdb_get(
+        "/discover/movie",
+        {
+            "region": "TW",
+            "release_date.lte": today_str,
+            "vote_count.gte": 400,
+            "sort_by": "vote_average.desc",
+            "page": 1,
+        },
+    ).get("results", [])
+    top_rated = format_movies(top_rated_raw, only_released=True)
+
+    hero = (
+        now_playing[0]
+        if now_playing
+        else (streaming_movies[0] if streaming_movies else None)
+    )
+
+    sections = []
+    if now_playing:
+        sections.append(
+            {
+                "title": "台灣院線現正熱映",
+                "subtitle": "同步全台戲院上映檔期",
+                "movies": now_playing,
+            }
+        )
+    if streaming_movies:
+        sections.append(
+            {
+                "title": "台灣合法串流熱門",
+                "subtitle": "Netflix、Disney+、friDay影音等正版平台熱播中",
+                "movies": streaming_movies,
+            }
+        )
+    if top_rated:
+        sections.append(
+            {
+                "title": "高分口碑必看精選",
+                "subtitle": "全球影迷高分認證佳作",
+                "movies": top_rated,
+            }
+        )
+    return hero, sections
+
+
+def get_taiwan_providers(movie_id: int):
+    data = tmdb_get(f"/movie/{movie_id}/watch/providers")
+    tw_info = data.get("results", {}).get("TW", {})
+    logo_base = "https://image.tmdb.org/t/p/w92"
+
+    def parse_list(key):
+        items = []
+        for p in tw_info.get(key, []):
+            items.append(
+                {
+                    "name": p.get("provider_name", ""),
+                    "logo": (
+                        f"{logo_base}{p['logo_path']}" if p.get("logo_path") else ""
+                    ),
+                }
+            )
+        return items
+
+    return {
+        "flatrate": parse_list("flatrate"),
+        "rent": parse_list("rent"),
+        "buy": parse_list("buy"),
+        "link": tw_info.get("link", ""),
+    }
+
+
+def get_global_reviews(movie_id: int):
+    zh_data = tmdb_get(
+        f"/movie/{movie_id}/reviews", {"language": "zh-TW"}
+    ).get("results", [])
+    en_data = tmdb_get(
+        f"/movie/{movie_id}/reviews", {"language": "en-US"}
+    ).get("results", [])
+    combined = zh_data + en_data
+    reviews = []
+    seen = set()
+    for r in combined:
+        rid = r.get("id")
+        if rid in seen:
+            continue
+        seen.add(rid)
+        author_details = r.get("author_details", {})
+        rating = author_details.get("rating")
+        content = re.sub(r"\s+", " ", r.get("content", "")).strip()
+        if len(content) > 220:
+            content = content[:220] + "..."
+        reviews.append(
+            {
+                "author": r.get("author", "TMDB 影迷"),
+                "rating": f"{rating}/10" if rating is not None else "未評分",
+                "content": content,
+                "date": r.get("created_at", "")[:10],
+            }
+        )
+        if len(reviews) >= 5:
+            break
+    return reviews
+
+
+# ==========================================
+# 5. Netflix 風格深色響應式前端介面
+# ==========================================
+HTML_TEMPLATE = """
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+  <title>CinePulse 台灣院線口碑與合法串流查詢</title>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <style>
+    :root {
+      --bg-dark: #0a0a0a;
+      --bg-card: #161616;
+      --accent-red: #e50914;
+      --text-main: #ffffff;
+      --text-muted: #a3a3a3;
+    }
+    * { box-sizing: border-box; }
+    body {
+      background-color: var(--bg-dark);
+      color: var(--text-main);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans TC", sans-serif;
+      margin: 0;
+      padding-bottom: calc(88px + env(safe-area-inset-bottom));
+      overflow-x: hidden;
+    }
+    a { text-decoration: none; color: inherit; }
+
+    /* 頂部懸浮導覽與搜尋列 */
+    .top-header {
+      position: sticky;
+      top: 0;
+      z-index: 1000;
+      background: linear-gradient(180deg, rgba(10,10,10,0.96) 0%, rgba(10,10,10,0.82) 100%);
+      backdrop-filter: blur(14px);
+      -webkit-backdrop-filter: blur(14px);
+      padding: 12px 16px;
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+    }
+    .brand-logo {
+      font-weight: 900;
+      font-size: 1.25rem;
+      letter-spacing: 0.5px;
+      color: var(--accent-red);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .search-box {
+      background: rgba(255,255,255,0.1);
+      border: 1px solid rgba(255,255,255,0.15);
+      border-radius: 999px;
+      color: #fff;
+      padding: 6px 14px;
+      font-size: 0.9rem;
+      width: 100%;
+    }
+    .search-box::placeholder { color: #999; }
+    .search-box:focus {
+      outline: none;
+      border-color: var(--accent-red);
+      background: rgba(255,255,255,0.14);
+    }
+
+    /* 類型橫向滑動膠囊 */
+    .genre-bar {
+      display: flex;
+      gap: 8px;
+      overflow-x: auto;
+      padding: 10px 16px;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+    }
+    .genre-bar::-webkit-scrollbar { display: none; }
+    .genre-pill {
+      flex: 0 0 auto;
+      padding: 6px 14px;
+      border-radius: 999px;
+      font-size: 0.82rem;
+      font-weight: 600;
+      background: rgba(255,255,255,0.08);
+      color: #e5e5e5;
+      border: 1px solid rgba(255,255,255,0.12);
+      transition: all 0.2s;
+    }
+    .genre-pill.active, .genre-pill:hover {
+      background: var(--accent-red);
+      color: #fff;
+      border-color: var(--accent-red);
+    }
+
+    /* 主視覺焦點橫幅 */
+    .hero-banner {
+      position: relative;
+      margin: 6px 16px 22px;
+      border-radius: 18px;
+      overflow: hidden;
+      min-height: 360px;
+      display: flex;
+      align-items: flex-end;
+      background-size: cover;
+      background-position: center;
+      box-shadow: 0 14px 35px rgba(0,0,0,0.75);
+      border: 1px solid rgba(255,255,255,0.12);
+    }
+    .hero-overlay {
+      width: 100%;
+      padding: 80px 20px 22px;
+      background: linear-gradient(180deg, rgba(10,10,10,0.05) 0%, rgba(10,10,10,0.78) 55%, rgba(10,10,10,0.98) 100%);
+    }
+    .hero-tag {
+      display: inline-block;
+      background: rgba(229, 9, 20, 0.9);
+      color: #fff;
+      font-size: 0.75rem;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 6px;
+      margin-bottom: 8px;
+      letter-spacing: 0.5px;
+    }
+    .hero-title {
+      font-size: 1.65rem;
+      font-weight: 800;
+      margin-bottom: 6px;
+      line-height: 1.25;
+    }
+    .hero-overview {
+      font-size: 0.86rem;
+      color: #d4d4d4;
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      margin-bottom: 14px;
+    }
+    .btn-netflix {
+      background-color: var(--accent-red);
+      color: #fff;
+      font-weight: 700;
+      border: none;
+      border-radius: 8px;
+      padding: 9px 18px;
+      font-size: 0.9rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-netflix:hover { background-color: #f40612; color: #fff; }
+
+    /* Netflix 橫向滑動海報牆（嚴格鎖定統一海報比例與寬高） */
+    .row-section { margin-bottom: 26px; }
+    .row-header { padding: 0 16px; margin-bottom: 10px; }
+    .row-title { font-size: 1.15rem; font-weight: 800; margin: 0; }
+    .row-subtitle { font-size: 0.78rem; color: var(--text-muted); margin: 2px 0 0; }
+    .carousel-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 12px;
+      overflow-x: auto;
+      padding: 4px 16px 10px;
+      scroll-snap-type: x mandatory;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+    }
+    .carousel-row::-webkit-scrollbar { display: none; }
+    .poster-card {
+      flex: 0 0 132px;
+      width: 132px;
+      min-width: 132px;
+      max-width: 132px;
+      scroll-snap-align: start;
+      transition: transform 0.2s ease;
+    }
+    .poster-card:active { transform: scale(0.96); }
+    .poster-wrap {
+      position: relative;
+      width: 132px;
+      height: 198px;
+      border-radius: 10px;
+      overflow: hidden;
+      background: #1f1f1f;
+      border: 1px solid rgba(255,255,255,0.08);
+    }
+    .poster-wrap img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      display: block;
+    }
+    .rating-pill {
+      position: absolute;
+      bottom: 6px;
+      left: 6px;
+      background: rgba(0, 0, 0, 0.78);
+      backdrop-filter: blur(6px);
+      color: #fbbf24;
+      font-size: 0.72rem;
+      font-weight: 700;
+      padding: 2px 7px;
+      border-radius: 5px;
+    }
+    .movie-name {
+      font-size: 0.84rem;
+      font-weight: 600;
+      margin-top: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      color: #f5f5f5;
+    }
+    .movie-year {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+    }
+
+    /* 搜尋 / 分類格狀排列（同樣鎖定 2:3 統一海報比例） */
+    .movie-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
+      gap: 14px;
+      padding: 0 16px;
+    }
+    .movie-grid .poster-card {
+      flex: unset;
+      width: 100%;
+      min-width: 0;
+      max-width: none;
+    }
+    .movie-grid .poster-wrap {
+      width: 100%;
+      height: auto;
+      aspect-ratio: 2 / 3;
+    }
+
+    /* 電影詳情頁卡片 */
+    .detail-box {
+      background: var(--bg-card);
+      border: 1px solid rgba(255,255,255,0.09);
+      border-radius: 14px;
+      padding: 16px;
+      margin: 0 16px 16px;
+    }
+    .provider-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      background: rgba(255,255,255,0.07);
+      border: 1px solid rgba(255,255,255,0.12);
+      border-radius: 10px;
+      padding: 6px 12px;
+      margin: 4px 6px 4px 0;
+      font-size: 0.84rem;
+      font-weight: 600;
+    }
+    .provider-chip img {
+      width: 24px;
+      height: 24px;
+      border-radius: 6px;
+    }
+    .review-card {
+      background: rgba(255,255,255,0.04);
+      border-left: 3px solid var(--accent-red);
+      border-radius: 8px;
+      padding: 12px;
+      margin-bottom: 10px;
+    }
+    .review-card.global { border-left-color: #38bdf8; }
+
+    /* 底部懸浮毛玻璃導覽列 */
+    .bottom-nav {
+      position: fixed;
+      bottom: 12px;
+      left: 16px;
+      right: 16px;
+      z-index: 1050;
+      background: rgba(24, 24, 27, 0.78);
+      backdrop-filter: blur(18px);
+      -webkit-backdrop-filter: blur(18px);
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 999px;
+      display: flex;
+      justify-content: space-around;
+      padding: 10px 8px;
+      box-shadow: 0 10px 30px rgba(0,0,0,0.65);
+    }
+    .nav-item-btn {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: #a3a3a3;
+      gap: 2px;
+    }
+    .nav-item-btn.active { color: #ffffff; }
+    .nav-item-btn span.icon { font-size: 1.1rem; }
+  </style>
+</head>
+<body>
+
+  <!-- 頂部搜尋與品牌列 -->
+  <header class="top-header">
+    <div class="d-flex align-items-center gap-2">
+      <a href="/" class="brand-logo">CINEPULSE</a>
+      <form action="/" method="get" class="flex-grow-1">
+        <input
+          id="topSearchInput"
+          type="text"
+          name="q"
+          class="search-box"
+          value="{{ query }}"
+          placeholder="搜尋片名（如：復仇者聯盟、沙丘）..."
+        >
+      </form>
+    </div>
+  </header>
+
+  {% if api_key_missing %}
+  <div class="alert alert-danger mx-3 mt-3" role="alert">
+    <strong>尚未設定 TMDB API Key：</strong>請在 Render 的 <code>Environment Variables</code> 設定 <code>TMDB_API_KEY</code>，或於 <code>app.py</code> 第 16 行填入你的金鑰。
+  </div>
+  {% endif %}
+
+  <!-- 類型橫向膠囊列（全繁體中文） -->
+  {% if page != 'detail' %}
+  <div class="genre-bar">
+    <a href="/" class="genre-pill {% if not selected_genre and page == 'home' %}active{% endif %}">全部推薦</a>
+    {% for g in genres %}
+      <a href="/?genre={{ g.id }}" class="genre-pill {% if selected_genre == g.id %}active{% endif %}">
+        {{ g.name }}
+      </a>
+    {% endfor %}
+  </div>
+  {% endif %}
+
+  <!-- ==================== 1. 首頁模式 ==================== -->
+  {% if page == 'home' %}
+    {% if hero %}
+    <section class="hero-banner" style="background-image: url('{{ hero.backdrop }}');">
+      <div class="hero-overlay">
+        <span class="hero-tag">院線熱映焦點 • {{ hero.release_date }}</span>
+        <h1 class="hero-title">{{ hero.title }}</h1>
+        <p class="hero-overview">{{ hero.overview }}</p>
+        <a href="/movie/{{ hero.id }}" class="btn-netflix">
+          ▶ 查看口碑與串流平台
+        </a>
+      </div>
+    </section>
+    {% endif %}
+
+    {% for sec in sections %}
+    <section class="row-section">
+      <div class="row-header">
+        <h2 class="row-title">{{ sec.title }}</h2>
+        <p class="row-subtitle">{{ sec.subtitle }}</p>
+      </div>
+      <div class="carousel-row">
+        {% for m in sec.movies %}
+        <a href="/movie/{{ m.id }}" class="poster-card">
+          <div class="poster-wrap">
+            <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+            <span class="rating-pill">★ {{ m.rating }}</span>
+          </div>
+          <div class="movie-name">{{ m.title }}</div>
+          <div class="movie-year">{{ m.release_date }}</div>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endfor %}
+
+  <!-- ==================== 2. 搜尋與類型篩選結果 ==================== -->
+  {% elif page in ['search', 'genre'] %}
+    <div class="px-3 mb-3 mt-1">
+      <h2 class="row-title">
+        {% if page == 'search' %}「{{ query }}」搜尋結果{% else %}{{ selected_genre_name }}電影精選{% endif %}
+      </h2>
+      <p class="row-subtitle">共找到 {{ grid_movies|length }} 部相關作品</p>
+    </div>
+
+    {% if grid_movies %}
+    <div class="movie-grid">
+      {% for m in grid_movies %}
+      <a href="/movie/{{ m.id }}" class="poster-card">
+        <div class="poster-wrap">
+          <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+          <span class="rating-pill">★ {{ m.rating }}</span>
+        </div>
+        <div class="movie-name">{{ m.title }}</div>
+        <div class="movie-year">{{ m.release_date }}</div>
+      </a>
+      {% endfor %}
+    </div>
+    {% else %}
+    <div class="detail-box text-center text-secondary py-5">
+      找不到符合條件的電影，請嘗試輸入其他關鍵字。
+    </div>
+    {% endif %}
+
+  <!-- ==================== 3. 開眼院線爬蟲與搜尋紀錄 ==================== -->
+  {% elif page == 'theaters' %}
+    <div class="detail-box mt-2">
+      <h2 class="row-title mb-1">開眼電影網 • 台灣院線即時榜</h2>
+      <p class="row-subtitle mb-3">即時爬取台灣戲院現正上映片單，點擊片名可直接查詢影評與串流資訊</p>
+      {% if theater_list %}
+        <div class="d-flex flex-wrap gap-2">
+          {% for title in theater_list %}
+          <a href="/?q={{ title }}" class="provider-chip">
+            🎬 {{ title }}
+          </a>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="text-secondary small mb-0">目前無法連線至開眼電影網，請稍後再試。</p>
+      {% endif %}
+    </div>
+
+    <div class="detail-box">
+      <h3 class="row-title mb-2">最近搜尋紀錄（SQLite 資料庫）</h3>
+      {% if recent_searches %}
+        <div class="d-flex flex-wrap gap-2">
+          {% for kw in recent_searches %}
+          <a href="/?q={{ kw }}" class="genre-pill">{{ kw }}</a>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="text-secondary small mb-0">尚無搜尋紀錄。</p>
+      {% endif %}
+    </div>
+
+  <!-- ==================== 4. 電影詳情、串流與雙欄影評頁 ==================== -->
+  {% elif page == 'detail' and movie %}
+    <section class="hero-banner mt-2" style="background-image: url('{{ movie.backdrop }}'); min-height: 280px;">
+      <div class="hero-overlay">
+        <a href="javascript:history.back()" class="badge bg-dark text-light border border-secondary mb-2 px-2 py-1">← 返回</a>
+        <h1 class="hero-title">{{ movie.title }}</h1>
+        <div class="small text-light opacity-75">
+          上映日期：{{ movie.release_date }} ｜ 片長：{{ movie.runtime }} 分鐘 ｜ TMDB 評分：★ {{ movie.rating }}
+        </div>
+      </div>
+    </section>
+
+    <!-- 口碑綜合進度條與簡介 -->
+    <div class="detail-box">
+      <div class="d-flex justify-content-between align-items-center mb-1">
+        <span class="fw-bold small">影迷口碑綜合指數</span>
+        <span class="fw-bold text-warning">{{ score_percent }}%</span>
+      </div>
+      <div class="progress mb-3" style="height: 8px; background: #2a2a2a;">
+        <div class="progress-bar bg-danger" role="progressbar" style="width: {{ score_percent }}%;"></div>
+      </div>
+      <p class="small text-light mb-0" style="line-height: 1.65;">{{ movie.overview }}</p>
+    </div>
+
+    <!-- 台灣合法串流平台查詢 -->
+    <div class="detail-box">
+      <h2 class="row-title mb-2">台灣合法串流平台（TW Watch Providers）</h2>
+      {% if providers.flatrate or providers.rent or providers.buy %}
+        {% if providers.flatrate %}
+          <div class="small text-secondary mt-2 mb-1">訂閱制無限看：</div>
+          <div>
+            {% for p in providers.flatrate %}
+            <span class="provider-chip">
+              {% if p.logo %}<img src="{{ p.logo }}" alt="{{ p.name }}">{% endif %}
+              {{ p.name }}
+            </span>
+            {% endfor %}
+          </div>
+        {% endif %}
+
+        {% if providers.rent %}
+          <div class="small text-secondary mt-2 mb-1">線上單片租借：</div>
+          <div>
+            {% for p in providers.rent %}
+            <span class="provider-chip">
+              {% if p.logo %}<img src="{{ p.logo }}" alt="{{ p.name }}">{% endif %}
+              {{ p.name }}
+            </span>
+            {% endfor %}
+          </div>
+        {% endif %}
+
+        {% if providers.buy %}
+          <div class="small text-secondary mt-2 mb-1">數位珍藏購買：</div>
+          <div>
+            {% for p in providers.buy %}
+            <span class="provider-chip">
+              {% if p.logo %}<img src="{{ p.logo }}" alt="{{ p.name }}">{% endif %}
+              {{ p.name }}
+            </span>
+            {% endfor %}
+          </div>
+        {% endif %}
+      {% else %}
+        <div class="alert alert-secondary bg-dark text-light border-secondary small mb-0">
+          目前台灣合法串流平台尚未上架（可能仍在院線熱映中或版權洽談中）。
+        </div>
+      {% endif %}
+    </div>
+
+    <!-- 雙欄口碑對比：台灣專業影評爬蟲 vs 全球觀眾影評 -->
+    <div class="detail-box">
+      <div class="row g-3">
+        <div class="col-12 col-md-6">
+          <h3 class="row-title mb-2">台灣影評媒體精選（即時爬蟲）</h3>
+          {% if tw_reviews %}
+            {% for r in tw_reviews %}
+            <a href="{{ r.url }}" target="_blank" rel="noopener" class="d-block review-card">
+              <div class="d-flex justify-content-between small text-danger fw-bold mb-1">
+                <span>{{ r.source }}</span>
+                <span>閱讀原文 ↗</span>
+              </div>
+              <div class="fw-bold small mb-1">{{ r.title }}</div>
+              <div class="text-secondary" style="font-size: 0.78rem;">{{ r.snippet }}</div>
+            </a>
+            {% endfor %}
+          {% else %}
+            <p class="small text-secondary">電影神搜與雀雀看電影暫無此片專題文章。</p>
+          {% endif %}
+        </div>
+
+        <div class="col-12 col-md-6">
+          <h3 class="row-title mb-2">全球觀眾真實短評（TMDB）</h3>
+          {% if global_reviews %}
+            {% for r in global_reviews %}
+            <div class="review-card global">
+              <div class="d-flex justify-content-between small text-info fw-bold mb-1">
+                <span>{{ r.author }}</span>
+                <span>{{ r.rating }} • {{ r.date }}</span>
+              </div>
+              <div class="text-light" style="font-size: 0.8rem; line-height: 1.5;">{{ r.content }}</div>
+            </div>
+            {% endfor %}
+          {% else %}
+            <p class="small text-secondary">暫無全球觀眾文字評論。</p>
+          {% endif %}
+        </div>
+      </div>
+    </div>
+
+    <!-- 同系列電影全集 -->
+    {% if collection_movies %}
+    <section class="row-section">
+      <div class="row-header">
+        <h2 class="row-title">{{ collection_name }} • 系列全集</h2>
+        <p class="row-subtitle">依上映時間排序</p>
+      </div>
+      <div class="carousel-row">
+        {% for m in collection_movies %}
+        <a href="/movie/{{ m.id }}" class="poster-card">
+          <div class="poster-wrap">
+            <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+            <span class="rating-pill">★ {{ m.rating }}</span>
+          </div>
+          <div class="movie-name">{{ m.title }}</div>
+          <div class="movie-year">{{ m.release_date }}</div>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    <!-- 相似推薦海報牆 -->
+    {% if recommendations %}
+    <section class="row-section">
+      <div class="row-header">
+        <h2 class="row-title">喜歡這部片的人也看過</h2>
+      </div>
+      <div class="carousel-row">
+        {% for m in recommendations %}
+        <a href="/movie/{{ m.id }}" class="poster-card">
+          <div class="poster-wrap">
+            <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+            <span class="rating-pill">★ {{ m.rating }}</span>
+          </div>
+          <div class="movie-name">{{ m.title }}</div>
+          <div class="movie-year">{{ m.release_date }}</div>
+        </a>
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+  {% endif %}
+
+  <!-- 底部懸浮毛玻璃導覽列 -->
+  <nav class="bottom-nav">
+    <a href="/" class="nav-item-btn {% if page == 'home' %}active{% endif %}">
+      <span class="icon">🏠</span>
+      <span>首頁</span>
+    </a>
+    <a href="javascript:void(0)" onclick="document.getElementById('topSearchInput').focus();" class="nav-item-btn {% if page == 'search' %}active{% endif %}">
+      <span class="icon">🔍</span>
+      <span>搜尋</span>
+    </a>
+    <a href="/?tab=theaters" class="nav-item-btn {% if page == 'theaters' %}active{% endif %}">
+      <span class="icon">🎟️</span>
+      <span>開眼院線</span>
+    </a>
+  </nav>
+
+</body>
+</html>
+"""
+
+
+# ==========================================
+# 6. Flask 路由設定
+# ==========================================
+@app.route("/")
+def index():
+    api_key_missing = not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY
+    genres = get_genres()
+    query = request.args.get("q", "").strip()
+    genre_id = request.args.get("genre", type=int)
+    tab = request.args.get("tab", "")
+
+    if tab == "theaters":
+        theater_list = crawl_atmovies_now_playing()
+        recent_searches = get_recent_searches()
+        return render_template_string(
+            HTML_TEMPLATE,
+            page="theaters",
+            genres=genres,
+            selected_genre=None,
+            query="",
+            theater_list=theater_list,
+            recent_searches=recent_searches,
+            api_key_missing=api_key_missing,
+        )
+
+    if query:
+        save_search_history(query)
+        raw = tmdb_get(
+            "/search/movie", {"query": query, "include_adult": "false"}
+        ).get("results", [])
+        grid_movies = format_movies(raw, only_released=False)
+        return render_template_string(
+            HTML_TEMPLATE,
+            page="search",
+            genres=genres,
+            selected_genre=None,
+            query=query,
+            grid_movies=grid_movies,
+            api_key_missing=api_key_missing,
+        )
+
+    if genre_id:
+        today_str = date.today().isoformat()
+        raw = tmdb_get(
+            "/discover/movie",
+            {
+                "with_genres": genre_id,
+                "release_date.lte": today_str,
+                "sort_by": "popularity.desc",
+            },
+        ).get("results", [])
+        grid_movies = format_movies(raw, only_released=True)
+        genre_name = next((g["name"] for g in genres if g["id"] == genre_id), "分類")
+        return render_template_string(
+            HTML_TEMPLATE,
+            page="genre",
+            genres=genres,
+            selected_genre=genre_id,
+            selected_genre_name=genre_name,
+            query="",
+            grid_movies=grid_movies,
+            api_key_missing=api_key_missing,
+        )
+
+    hero, sections = get_home_data()
+    return render_template_string(
+        HTML_TEMPLATE,
+        page="home",
+        genres=genres,
+        selected_genre=None,
+        query="",
+        hero=hero,
+        sections=sections,
+        api_key_missing=api_key_missing,
+    )
+
+
+@app.route("/movie/<int:movie_id>")
+def movie_detail(movie_id: int):
+    api_key_missing = not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY
+    data = tmdb_get(f"/movie/{movie_id}", {"append_to_response": "recommendations"})
+    if not data or not data.get("id"):
+        return "找不到該電影資料", 404
+
+    title = data.get("title") or data.get("original_title", "未命名電影")
+    rating = round(float(data.get("vote_average", 0)), 1)
+    movie = {
+        "id": data["id"],
+        "title": title,
+        "overview": data.get("overview") or "暫無中文劇情簡介。",
+        "backdrop": (
+            f"{BACKDROP_BASE}{data['backdrop_path']}"
+            if data.get("backdrop_path")
+            else (f"{IMG_BASE}{data['poster_path']}" if data.get("poster_path") else "")
+        ),
+        "rating": rating,
+        "release_date": data.get("release_date") or "未知",
+        "runtime": data.get("runtime") or "未知",
+    }
+
+    providers = get_taiwan_providers(movie_id)
+    tw_reviews = get_taiwan_media_reviews(title)
+    global_reviews = get_global_reviews(movie_id)
+
+    # 同系列電影
+    collection_name = None
+    collection_movies = []
+    belongs = data.get("belongs_to_collection")
+    if belongs and belongs.get("id"):
+        col_data = tmdb_get(f"/collection/{belongs['id']}")
+        collection_name = col_data.get("name", "同系列作品")
+        parts = sorted(
+            col_data.get("parts", []),
+            key=lambda x: x.get("release_date") or "9999-99-99",
+        )
+        collection_movies = format_movies(parts, only_released=False)
+
+    rec_raw = data.get("recommendations", {}).get("results", [])
+    recommendations = format_movies(rec_raw, only_released=True)[:12]
+    score_percent = min(100, max(10, int(rating * 10)))
+
+    return render_template_string(
+        HTML_TEMPLATE,
+        page="detail",
+        genres=[],
+        selected_genre=None,
+        query="",
+        movie=movie,
+        providers=providers,
+        tw_reviews=tw_reviews,
+        global_reviews=global_reviews,
+        collection_name=collection_name,
+        collection_movies=collection_movies,
+        recommendations=recommendations,
+        score_percent=score_percent,
+        api_key_missing=api_key_missing,
+    )
+
+
+init_db()
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port, debug=True)
