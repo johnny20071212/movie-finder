@@ -251,48 +251,64 @@ def init_db():
         CREATE TABLE IF NOT EXISTS movie_views (
             movie_id INTEGER PRIMARY KEY,
             title TEXT NOT NULL,
+            poster_path TEXT DEFAULT '',
             views INTEGER NOT NULL DEFAULT 1,
             updated_at TEXT NOT NULL
         )
         """
     )
+    try:
+        c.execute("ALTER TABLE movie_views ADD COLUMN poster_path TEXT DEFAULT ''")
+    except sqlite3.OperationalError:
+        pass
     conn.commit()
     conn.close()
 
 
-def record_movie_view(movie_id: int, title: str) -> int:
+def record_movie_view(movie_id: int, title: str, poster_path: str = "") -> int:
     """累加並回傳該部電影在本站的瀏覽觀看次數"""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
-    c.execute("SELECT views FROM movie_views WHERE movie_id = ?", (movie_id,))
+    c.execute("SELECT views, poster_path FROM movie_views WHERE movie_id = ?", (movie_id,))
     row = c.fetchone()
     if row:
         new_views = int(row[0]) + 1
+        final_poster = poster_path or (row[1] or "")
         c.execute(
-            "UPDATE movie_views SET title = ?, views = ?, updated_at = ? WHERE movie_id = ?",
-            (title, new_views, now_str, movie_id),
+            "UPDATE movie_views SET title = ?, poster_path = ?, views = ?, updated_at = ? WHERE movie_id = ?",
+            (title, final_poster, new_views, now_str, movie_id),
         )
     else:
         new_views = 1
         c.execute(
-            "INSERT INTO movie_views (movie_id, title, views, updated_at) VALUES (?, ?, ?, ?)",
-            (movie_id, title, new_views, now_str),
+            "INSERT INTO movie_views (movie_id, title, poster_path, views, updated_at) VALUES (?, ?, ?, ?, ?)",
+            (movie_id, title, poster_path or "", new_views, now_str),
         )
     conn.commit()
     conn.close()
     return new_views
 
 
-def get_top_viewed_movies(limit: int = 8):
+def get_top_viewed_movies(limit: int = 10):
     """取得本站瀏覽觀看人數最多的電影排行"""
     conn = sqlite3.connect(DB_PATH)
     c = conn.cursor()
     c.execute(
-        "SELECT movie_id, title, views FROM movie_views ORDER BY views DESC, updated_at DESC LIMIT ?",
+        "SELECT movie_id, title, poster_path, views FROM movie_views ORDER BY views DESC, updated_at DESC LIMIT ?",
         (limit,),
     )
-    rows = [{"id": r[0], "title": r[1], "views": r[2]} for r in c.fetchall()]
+    rows = []
+    for r in c.fetchall():
+        p_path = r[2] or ""
+        rows.append(
+            {
+                "id": r[0],
+                "title": r[1],
+                "poster": f"{IMG_BASE}{p_path}" if p_path else "",
+                "views": r[3],
+            }
+        )
     conn.close()
     return rows
 
@@ -369,6 +385,59 @@ def crawl_atmovies_now_playing():
             break
 
     return titles, "台灣院線現正熱映（雲端主機跨境自動備援）"
+
+
+def get_theater_showcase_data():
+    """將開眼電影網院線片單配對 TMDB 海報、評分與劇照，打造與首頁一致的視覺呈現"""
+    titles, theater_source = crawl_atmovies_now_playing()
+
+    raw_p1 = tmdb_get("/movie/now_playing", {"region": "TW", "page": 1}).get("results", [])
+    raw_p2 = tmdb_get("/movie/now_playing", {"region": "TW", "page": 2}).get("results", [])
+    tw_pool = format_movies(raw_p1 + raw_p2, only_released=True)
+
+    def norm_title(text: str) -> str:
+        return re.sub(r"[\s:：\-－・·!！?？「」『』（）()]+", "", text).lower()
+
+    pool_by_norm = {norm_title(m["title"]): m for m in tw_pool}
+    matched_movies = []
+    seen_ids = set()
+    unmatched_titles = []
+
+    for raw_t in titles:
+        nt = norm_title(raw_t)
+        found = pool_by_norm.get(nt)
+        if not found and nt:
+            for cand in tw_pool:
+                cn = norm_title(cand["title"])
+                if cn and (nt in cn or cn in nt):
+                    found = cand
+                    break
+
+        if not found and len(matched_movies) < 16:
+            s_raw = tmdb_get(
+                "/search/movie", {"query": raw_t, "include_adult": "false"}
+            ).get("results", [])
+            s_list = format_movies(s_raw, only_released=False)
+            if s_list:
+                found = s_list[0]
+
+        if found:
+            if found["id"] not in seen_ids:
+                seen_ids.add(found["id"])
+                matched_movies.append(found)
+        else:
+            unmatched_titles.append(raw_t)
+
+    # 若配對數量不足，自動由台灣院線現正熱映片單補足，維持海報牆豐富度
+    for cand in tw_pool:
+        if len(matched_movies) >= 18:
+            break
+        if cand["id"] not in seen_ids:
+            seen_ids.add(cand["id"])
+            matched_movies.append(cand)
+
+    theater_hero = matched_movies[0] if matched_movies else None
+    return theater_hero, matched_movies, theater_source, unmatched_titles
 
 
 def crawl_agentm_reviews(movie_title: str):
@@ -941,6 +1010,17 @@ HTML_TEMPLATE = """
       padding: 2px 7px;
       border-radius: 5px;
     }
+    .rank-pill {
+      position: absolute;
+      top: 6px;
+      left: 6px;
+      background: rgba(229, 9, 20, 0.9);
+      color: #fff;
+      font-size: 0.68rem;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 5px;
+    }
     .movie-name {
       font-size: 0.84rem;
       font-weight: 600;
@@ -959,7 +1039,7 @@ HTML_TEMPLATE = """
       margin-top: 1px;
     }
 
-    /* 搜尋 / 分類格狀排列 */
+    /* 搜尋 / 分類 / 展開網格排列 */
     .movie-grid {
       display: grid;
       grid-template-columns: repeat(auto-fill, minmax(135px, 1fr));
@@ -1242,27 +1322,109 @@ HTML_TEMPLATE = """
     </div>
     {% endif %}
 
-  <!-- ==================== 3. 開眼院線爬蟲、各地區快速訂票與統計 ==================== -->
+  <!-- ==================== 3. 開眼院線即時榜（同首頁海報牆風格） ==================== -->
   {% elif page == 'theaters' %}
-    <div class="detail-box mt-2">
-      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
-        <h2 class="row-title mb-0">開眼電影網 • 台灣院線即時榜</h2>
-        <span class="badge bg-danger bg-opacity-75">{{ theater_source }}</span>
-      </div>
-      <p class="row-subtitle mb-3">點擊任意片名，即可查詢該片各地區購票引導、票房與影評</p>
-      {% if theater_list %}
+    {% if theater_hero %}
+    <section class="hero-banner" style="background-image: url('{{ theater_hero.backdrop }}');">
+      <div class="hero-overlay">
+        <span class="hero-tag">開眼院線即時榜首 • {{ theater_hero.release_date }} • {{ theater_hero.watchers_label }}</span>
+        <h1 class="hero-title">{{ theater_hero.title }}</h1>
+        <p class="hero-overview">{{ theater_hero.overview }}</p>
         <div class="d-flex flex-wrap gap-2">
-          {% for title in theater_list %}
-          <a href="/?q={{ title }}" class="provider-chip">
-            🎬 {{ title }}
+          <a href="/movie/{{ theater_hero.id }}#ticketing" class="btn-ticket">
+            🎟️ 各地區購票與場次
           </a>
+          <a href="/movie/{{ theater_hero.id }}" class="btn-netflix">
+            ▶ 票房、口碑與串流
+          </a>
+        </div>
+      </div>
+    </section>
+    {% endif %}
+
+    <!-- 開眼電影網台灣院線即時榜海報牆 -->
+    <section class="row-section">
+      <div class="row-header d-flex justify-content-between align-items-end flex-wrap gap-2">
+        <div>
+          <div class="d-flex align-items-center gap-2 flex-wrap">
+            <h2 class="row-title">開眼電影網 • 台灣院線即時榜</h2>
+            <span class="badge bg-danger bg-opacity-75">{{ theater_source }}</span>
+          </div>
+          <p class="row-subtitle">點擊海報直接查看預告片、票房與各地區購票 • 共 {{ theater_movies|length }} 部</p>
+        </div>
+        {% if theater_movies %}
+        <button
+          type="button"
+          id="toggleTheaterLayoutBtn"
+          class="genre-pill py-1 px-3"
+          onclick="toggleTheaterLayout()"
+        >
+          展開全部網格
+        </button>
+        {% endif %}
+      </div>
+
+      {% if theater_movies %}
+      <div id="theaterMoviesContainer" class="carousel-row">
+        {% for m in theater_movies %}
+        <a href="/movie/{{ m.id }}" class="poster-card">
+          <div class="poster-wrap">
+            <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+            <span class="rank-pill">TOP {{ loop.index }}</span>
+            <span class="rating-pill">★ {{ m.rating }}</span>
+          </div>
+          <div class="movie-name">{{ m.title }}</div>
+          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
+        </a>
+        {% endfor %}
+      </div>
+      {% else %}
+      <div class="detail-box text-secondary small">
+        目前暫無院線片單資料，請確認 API 金鑰設定後重新整理。
+      </div>
+      {% endif %}
+
+      {% if unmatched_titles %}
+      <div class="px-3 mt-2">
+        <div class="small text-secondary mb-1">其他院線上映新片（點擊搜尋）：</div>
+        <div class="d-flex flex-wrap gap-2">
+          {% for title in unmatched_titles %}
+          <a href="/?q={{ title }}" class="genre-pill">🎬 {{ title }}</a>
           {% endfor %}
         </div>
-      {% else %}
-        <p class="text-secondary small mb-0">目前暫無院線片單資料，請確認 API 金鑰設定後重新整理。</p>
+      </div>
       {% endif %}
-    </div>
+    </section>
 
+    <!-- 本站熱門觀看排行（同首頁海報牆風格） -->
+    {% if top_viewed %}
+    <section class="row-section">
+      <div class="row-header">
+        <h2 class="row-title">本站熱門觀看排行</h2>
+        <p class="row-subtitle">SQLite 資料庫即時累計點閱統計</p>
+      </div>
+      <div class="carousel-row">
+        {% for item in top_viewed %}
+          {% if item.poster %}
+          <a href="/movie/{{ item.id }}" class="poster-card">
+            <div class="poster-wrap">
+              <img src="{{ item.poster }}" alt="{{ item.title }}" loading="lazy">
+              <span class="rating-pill">👁️ {{ item.views }} 人觀看</span>
+            </div>
+            <div class="movie-name">{{ item.title }}</div>
+            <div class="movie-meta">本站熱門榜 #{{ loop.index }}</div>
+          </a>
+          {% else %}
+          <a href="/movie/{{ item.id }}" class="provider-chip">
+            👁️ {{ item.title }} <span class="text-warning">({{ item.views }} 人觀看)</span>
+          </a>
+          {% endif %}
+        {% endfor %}
+      </div>
+    </section>
+    {% endif %}
+
+    <!-- 全台各縣市即時場次與線上訂票入口 -->
     <div class="detail-box ticket-box">
       <h3 class="row-title mb-1">全台各縣市即時場次與線上訂票入口</h3>
       <p class="row-subtitle mb-3">依所在地區快速查詢當地戲院放映時刻表</p>
@@ -1283,21 +1445,7 @@ HTML_TEMPLATE = """
       </div>
     </div>
 
-    <div class="detail-box">
-      <h3 class="row-title mb-2">本站熱門觀看排行（SQLite 即時統計）</h3>
-      {% if top_viewed %}
-        <div class="d-flex flex-wrap gap-2">
-          {% for item in top_viewed %}
-          <a href="/movie/{{ item.id }}" class="provider-chip">
-            👁️ {{ item.title }} <span class="text-warning">({{ item.views }} 人觀看)</span>
-          </a>
-          {% endfor %}
-        </div>
-      {% else %}
-        <p class="text-secondary small mb-0">尚無瀏覽統計資料（點進任意電影詳情頁後，系統會自動累計觀看人數）。</p>
-      {% endif %}
-    </div>
-
+    <!-- 最近搜尋紀錄 -->
     <div class="detail-box">
       <h3 class="row-title mb-2">最近搜尋紀錄（SQLite 資料庫）</h3>
       {% if recent_searches %}
@@ -1310,6 +1458,25 @@ HTML_TEMPLATE = """
         <p class="text-secondary small mb-0">尚無搜尋紀錄（在上方搜尋欄輸入片名並送出後，系統會自動記錄於此）。</p>
       {% endif %}
     </div>
+
+    <script>
+      function toggleTheaterLayout() {
+        const container = document.getElementById('theaterMoviesContainer');
+        const btn = document.getElementById('toggleTheaterLayoutBtn');
+        if (!container || !btn) return;
+        if (container.classList.contains('carousel-row')) {
+          container.classList.remove('carousel-row');
+          container.classList.add('movie-grid');
+          btn.textContent = '切換橫向滑動';
+          btn.classList.add('active');
+        } else {
+          container.classList.remove('movie-grid');
+          container.classList.add('carousel-row');
+          btn.textContent = '展開全部網格';
+          btn.classList.remove('active');
+        }
+      }
+    </script>
 
   <!-- ==================== 4. 電影詳情、預告片、票房、地區購票與影評頁 ==================== -->
   {% elif page == 'detail' and movie %}
@@ -1676,7 +1843,7 @@ def index():
     tab = request.args.get("tab", "")
 
     if tab == "theaters":
-        theater_list, theater_source = crawl_atmovies_now_playing()
+        theater_hero, theater_movies, theater_source, unmatched_titles = get_theater_showcase_data()
         recent_searches = get_recent_searches()
         top_viewed = get_top_viewed_movies()
         return render_template_string(
@@ -1685,8 +1852,10 @@ def index():
             genres=genres,
             selected_genre=None,
             query="",
-            theater_list=theater_list,
+            theater_hero=theater_hero,
+            theater_movies=theater_movies,
             theater_source=theater_source,
+            unmatched_titles=unmatched_titles,
             regional_ticketing=TAIWAN_REGIONAL_TICKETING,
             top_viewed=top_viewed,
             recent_searches=recent_searches,
@@ -1758,7 +1927,8 @@ def movie_detail(movie_id: int):
     revenue = int(data.get("revenue") or 0)
     budget = int(data.get("budget") or 0)
     rel_date = data.get("release_date") or ""
-    local_views = record_movie_view(movie_id, title)
+    poster_path = data.get("poster_path") or ""
+    local_views = record_movie_view(movie_id, title, poster_path)
 
     # 判定是否為台灣院線現正熱映中（比對 TMDB 台灣現正熱映片單或上映 75 天內）
     now_playing_raw = tmdb_get("/movie/now_playing", {"region": "TW", "page": 1}).get("results", [])
@@ -1784,7 +1954,7 @@ def movie_detail(movie_id: int):
         "backdrop": (
             f"{BACKDROP_BASE}{data['backdrop_path']}"
             if data.get("backdrop_path")
-            else (f"{IMG_BASE}{data['poster_path']}" if data.get("poster_path") else "")
+            else (f"{IMG_BASE}{poster_path}" if poster_path else "")
         ),
         "rating": rating,
         "vote_count": vote_count,
