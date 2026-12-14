@@ -14,7 +14,7 @@ app = Flask(__name__)
 # ==========================================
 # 1. API 與外部串流連結設定
 # ==========================================
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "請在這裡貼上你的TMDB_API_KEY")
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "23006828f109f93ed556370cca07abe7")
 # 預設留空：自動透過 Google 搜尋最新可用劇迷網址（略過電信商網域封鎖）；亦可於 Render 環境變數設定 GIMY_DOMAIN
 GIMY_DOMAIN = os.environ.get("GIMY_DOMAIN", "").strip().rstrip("/")
 
