@@ -1,3 +1,4 @@
+import json
 import os
 import re
 import sqlite3
@@ -13,8 +14,8 @@ app = Flask(__name__)
 # ==========================================
 # 1. API 與外部串流連結設定
 # ==========================================
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "23006828f109f93ed556370cca07abe7")
-# 留空則自動透過搜尋引擎找最新可用劇迷網址（避免單一網域遭封鎖）；亦可於 Render 環境變數設定 GIMY_DOMAIN
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "請在這裡貼上你的TMDB_API_KEY")
+# 預設留空：自動透過 Google 搜尋最新可用劇迷網址（略過電信商網域封鎖）；亦可於 Render 環境變數設定 GIMY_DOMAIN
 GIMY_DOMAIN = os.environ.get("GIMY_DOMAIN", "").strip().rstrip("/")
 
 TMDB_BASE = "https://api.themoviedb.org/3"
@@ -54,9 +55,171 @@ ZH_TW_GENRE_MAP = {
     37: "西部",
 }
 
+# 台灣各地區影城與購票資訊資料庫
+TAIWAN_REGIONAL_TICKETING = [
+    {
+        "key": "taipei",
+        "name": "台北市",
+        "price_range": "一般廳全票約 NT$330 – 400（大巨蛋秀泰 / 松仁 MUVIE 約 NT$400）",
+        "cinemas": [
+            "信義威秀 / 松仁 MUVIE 威秀",
+            "台北大巨蛋秀泰 / 今日秀泰",
+            "美麗華大直影城（IMAX）",
+            "西門國賓大戲院 / 長春國賓",
+            "台北天母新光影城",
+            "西門 in89 豪華影城",
+        ],
+        "tip": "週末黃金時段建議提前 2～3 天劃位；威秀影城固定於每週三中午 12:00～18:00 開放週五起一週新場次。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a02/",
+        "booking_links": [
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
+        ],
+    },
+    {
+        "key": "newtaipei",
+        "name": "新北市",
+        "price_range": "一般廳全票約 NT$310 – 350",
+        "cinemas": [
+            "板橋大遠百威秀（IMAX）",
+            "中和環球威秀 / 林口三井威秀",
+            "板橋秀泰 / 樹林秀泰 / 土城秀泰",
+            "新莊晶冠國賓影城 / 淡水禮萊國賓",
+        ],
+        "tip": "板橋大遠百 IMAX 與林口三井 4DX 為熱門特殊廳，建議先用線上訂票查詢剩餘座位再出發。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a02/",
+        "booking_links": [
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        ],
+    },
+    {
+        "key": "taoyuan",
+        "name": "桃園市",
+        "price_range": "一般廳全票約 NT$300 – 340",
+        "cinemas": [
+            "桃園統領威秀影城",
+            "桃園青埔新光影城（LUXE / 杜比影院）",
+            "八德廣豐國賓影城",
+            "中壢大江星橋國際影城",
+            "桃園 in89 統領影城",
+        ],
+        "tip": "青埔新光影城支援 ez訂 跨平台選位與多家信用卡紅利折抵；加入國賓 A+ 會員可享不限時段優惠票價。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a03/",
+        "booking_links": [
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        ],
+    },
+    {
+        "key": "hsinchu",
+        "name": "新竹／苗栗",
+        "price_range": "一般廳全票約 NT$300 – 330",
+        "cinemas": [
+            "新竹巨城威秀影城（IMAX）",
+            "新竹大遠百威秀（Gold Class）",
+            "竹北百老匯影城",
+            "苗栗頭份尚順威秀影城",
+        ],
+        "tip": "巨城威秀假日人潮密集，建議透過威秀官方 App 線上購票，開演前直接掃描電子票券 QR Code 進場免排隊。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a35/",
+        "booking_links": [
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+        ],
+    },
+    {
+        "key": "taichung",
+        "name": "台中市",
+        "price_range": "一般廳全票約 NT$300 – 340",
+        "cinemas": [
+            "台中大遠百威秀（IMAX）",
+            "台中老虎城威秀（Gold Class）",
+            "台中站前秀泰 / 文心秀泰 / 麗寶秀泰",
+            "台中中港新光影城",
+            "台中豐原 in89 豪華影城",
+        ],
+        "tip": "新光影城與秀泰影城線上訂位後，若未取電子票需於開演前 30～40 分鐘至現場取票機完成領票。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a04/",
+        "booking_links": [
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
+        ],
+    },
+    {
+        "key": "tainan",
+        "name": "台南市",
+        "price_range": "一般廳全票約 NT$290 – 320",
+        "cinemas": [
+            "台南南紡威秀（IMAX / Gold Class）",
+            "台南大遠百威秀 / 台南 FOCUS 威秀",
+            "台南仁德秀泰影城",
+            "台南西門新光影城",
+            "台南國賓影城",
+        ],
+        "tip": "台南國賓影城與南紡威秀場次選擇豐富，開車前往可留意百貨消費與電影票根停車折抵優惠。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a06/",
+        "booking_links": [
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
+            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+        ],
+    },
+    {
+        "key": "kaohsiung",
+        "name": "高雄市",
+        "price_range": "一般廳全票約 NT$290 – 330",
+        "cinemas": [
+            "高雄大遠百威秀（IMAX / 4DX）",
+            "高雄夢時代秀泰 / 岡山秀泰 / 台鋁秀泰",
+            "高雄義大國賓 / 草衙道 SKM Park 國賓",
+            "高雄大立 in89 豪華影城",
+        ],
+        "tip": "夢時代秀泰與大遠百威秀提供多款特殊巨幕與震動座椅影廳，訂票前請確認廳別與票價差異。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/a07/",
+        "booking_links": [
+            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        ],
+    },
+    {
+        "key": "other",
+        "name": "基隆／宜花東／屏東離島",
+        "price_range": "一般廳全票約 NT$280 – 310",
+        "cinemas": [
+            "基隆秀泰影城",
+            "宜蘭新月豪華影城 / 羅東日新戲院",
+            "花蓮新天堂樂園威秀（IMAX）/ 花蓮秀泰",
+            "台東秀泰影城",
+            "屏東環球國賓影城 / 澎湖・金門 in89 影城",
+        ],
+        "tip": "非六都縣市每日放映場次較精簡，出發前務必先透過開眼時刻表或影城官網確認當日場次。",
+        "atmovies_url": "https://www.atmovies.com.tw/showtime/",
+        "booking_links": [
+            {"name": "開眼全台地區時刻表", "url": "https://www.atmovies.com.tw/showtime/"},
+            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
+            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        ],
+    },
+]
+
 
 # ==========================================
-# 2. SQLite 資料庫初始化與快取功能
+# 2. SQLite 資料庫初始化、快取與觀看次數統計
 # ==========================================
 def init_db():
     conn = sqlite3.connect(DB_PATH)
@@ -83,8 +246,55 @@ def init_db():
         )
         """
     )
+    c.execute(
+        """
+        CREATE TABLE IF NOT EXISTS movie_views (
+            movie_id INTEGER PRIMARY KEY,
+            title TEXT NOT NULL,
+            views INTEGER NOT NULL DEFAULT 1,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
     conn.commit()
     conn.close()
+
+
+def record_movie_view(movie_id: int, title: str) -> int:
+    """累加並回傳該部電影在本站的瀏覽觀看次數"""
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute("SELECT views FROM movie_views WHERE movie_id = ?", (movie_id,))
+    row = c.fetchone()
+    if row:
+        new_views = int(row[0]) + 1
+        c.execute(
+            "UPDATE movie_views SET title = ?, views = ?, updated_at = ? WHERE movie_id = ?",
+            (title, new_views, now_str, movie_id),
+        )
+    else:
+        new_views = 1
+        c.execute(
+            "INSERT INTO movie_views (movie_id, title, views, updated_at) VALUES (?, ?, ?, ?)",
+            (movie_id, title, new_views, now_str),
+        )
+    conn.commit()
+    conn.close()
+    return new_views
+
+
+def get_top_viewed_movies(limit: int = 8):
+    """取得本站瀏覽觀看人數最多的電影排行"""
+    conn = sqlite3.connect(DB_PATH)
+    c = conn.cursor()
+    c.execute(
+        "SELECT movie_id, title, views FROM movie_views ORDER BY views DESC, updated_at DESC LIMIT ?",
+        (limit,),
+    )
+    rows = [{"id": r[0], "title": r[1], "views": r[2]} for r in c.fetchall()]
+    conn.close()
+    return rows
 
 
 def save_search_history(query: str):
@@ -266,7 +476,7 @@ def get_taiwan_media_reviews(movie_title: str):
 
 
 # ==========================================
-# 4. TMDB API 資料擷取與已上映過濾器
+# 4. TMDB API 資料擷取、票房換算與熱映判定
 # ==========================================
 def tmdb_get(endpoint: str, params=None):
     if not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY:
@@ -281,6 +491,33 @@ def tmdb_get(endpoint: str, params=None):
     except Exception:
         pass
     return {}
+
+
+def format_watcher_count(vote_count: int) -> str:
+    """將全球觀看評價人數轉換為簡潔中文顯示格式"""
+    if vote_count >= 10000:
+        return f"{vote_count / 10000:.1f}萬人觀看"
+    if vote_count > 0:
+        return f"{vote_count:,}人觀看"
+    return "新片熱映中"
+
+
+def format_box_office_usd(amount: int) -> str:
+    """將美元票房或預算轉換為易讀的美元與新台幣換算字串"""
+    if not amount or amount <= 0:
+        return "統計更新中"
+    ntd_billion = (amount * 32) / 100_000_000  # 以 1 USD ≈ 32 TWD 換算新台幣億
+    if amount >= 100_000_000:
+        usd_str = f"US${amount / 100_000_000:.2f} 億"
+    elif amount >= 10_000:
+        usd_str = f"US${amount / 10_000:,.0f} 萬"
+    else:
+        usd_str = f"US${amount:,}"
+
+    if ntd_billion >= 1:
+        return f"{usd_str}（約 NT${ntd_billion:.1f} 億元）"
+    ntd_million = (amount * 32) / 10_000
+    return f"{usd_str}（約 NT${ntd_million:,.0f} 萬元）"
 
 
 def format_movies(raw_list, only_released=True):
@@ -298,6 +535,7 @@ def format_movies(raw_list, only_released=True):
             if not rel_date or rel_date > today_str:
                 continue
         seen_ids.add(mid)
+        vote_count = int(m.get("vote_count") or 0)
         cleaned.append(
             {
                 "id": mid,
@@ -311,6 +549,8 @@ def format_movies(raw_list, only_released=True):
                     else f"{IMG_BASE}{poster}"
                 ),
                 "rating": round(float(m.get("vote_average", 0)), 1),
+                "vote_count": vote_count,
+                "watchers_label": format_watcher_count(vote_count),
                 "release_date": rel_date or "上映日期未知",
                 "year": rel_date[:4] if len(rel_date) >= 4 else "",
             }
@@ -379,7 +619,7 @@ def get_home_data():
         sections.append(
             {
                 "title": "台灣院線現正熱映",
-                "subtitle": "同步全台戲院上映檔期",
+                "subtitle": "同步全台戲院上映檔期 • 點進可查各地區購票",
                 "movies": now_playing,
             }
         )
@@ -568,6 +808,7 @@ HTML_TEMPLATE = """
       color: #e5e5e5;
       border: 1px solid rgba(255,255,255,0.12);
       transition: all 0.2s;
+      cursor: pointer;
     }
     .genre-pill.active, .genre-pill:hover {
       background: var(--accent-red);
@@ -633,6 +874,19 @@ HTML_TEMPLATE = """
       gap: 6px;
     }
     .btn-netflix:hover { background-color: #f40612; color: #fff; }
+    .btn-ticket {
+      background-color: rgba(245, 158, 11, 0.18);
+      color: #fbbf24;
+      font-weight: 700;
+      border: 1px solid rgba(245, 158, 11, 0.55);
+      border-radius: 8px;
+      padding: 9px 16px;
+      font-size: 0.9rem;
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .btn-ticket:hover { background-color: rgba(245, 158, 11, 0.32); color: #fff; }
 
     /* Netflix 橫向滑動海報牆（嚴格鎖定統一海報比例與寬高） */
     .row-section { margin-bottom: 26px; }
@@ -696,9 +950,13 @@ HTML_TEMPLATE = """
       text-overflow: ellipsis;
       color: #f5f5f5;
     }
-    .movie-year {
-      font-size: 0.74rem;
+    .movie-meta {
+      font-size: 0.72rem;
       color: var(--text-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      margin-top: 1px;
     }
 
     /* 搜尋 / 分類格狀排列 */
@@ -728,6 +986,10 @@ HTML_TEMPLATE = """
       padding: 16px;
       margin: 0 16px 16px;
     }
+    .ticket-box {
+      background: linear-gradient(145deg, rgba(245, 158, 11, 0.12) 0%, rgba(22, 22, 22, 0.98) 65%);
+      border: 1px solid rgba(245, 158, 11, 0.35);
+    }
     .trailer-container {
       position: relative;
       width: 100%;
@@ -745,6 +1007,39 @@ HTML_TEMPLATE = """
       width: 100%;
       height: 100%;
       border: 0;
+    }
+    .stat-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      background: rgba(255,255,255,0.08);
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 8px;
+      padding: 4px 10px;
+      font-size: 0.78rem;
+      font-weight: 600;
+      color: #e5e5e5;
+    }
+    .finance-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 10px;
+    }
+    .finance-card {
+      background: rgba(255,255,255,0.04);
+      border: 1px solid rgba(255,255,255,0.08);
+      border-radius: 10px;
+      padding: 10px 12px;
+    }
+    .finance-label {
+      font-size: 0.74rem;
+      color: var(--text-muted);
+      margin-bottom: 3px;
+    }
+    .finance-val {
+      font-size: 0.88rem;
+      font-weight: 700;
+      color: #fbbf24;
     }
     .provider-chip {
       display: inline-flex;
@@ -767,6 +1062,40 @@ HTML_TEMPLATE = """
       width: 24px;
       height: 24px;
       border-radius: 6px;
+    }
+    .region-tabs {
+      display: flex;
+      gap: 6px;
+      overflow-x: auto;
+      padding-bottom: 8px;
+      scrollbar-width: none;
+      -webkit-overflow-scrolling: touch;
+    }
+    .region-tabs::-webkit-scrollbar { display: none; }
+    .region-btn {
+      flex: 0 0 auto;
+      background: rgba(255,255,255,0.07);
+      color: #e5e5e5;
+      border: 1px solid rgba(255,255,255,0.14);
+      border-radius: 999px;
+      padding: 5px 12px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .region-btn.active {
+      background: #f59e0b;
+      color: #111;
+      border-color: #f59e0b;
+      font-weight: 800;
+    }
+    .guide-step {
+      background: rgba(255,255,255,0.04);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 0.78rem;
+      color: #d4d4d4;
+      border-left: 3px solid #f59e0b;
     }
     .review-card {
       background: rgba(255,255,255,0.04);
@@ -828,7 +1157,7 @@ HTML_TEMPLATE = """
 
   {% if api_key_missing %}
   <div class="alert alert-danger mx-3 mt-3" role="alert">
-    <strong>尚未設定 TMDB API Key：</strong>請在 Render 的 <code>Environment Variables</code> 設定 <code>TMDB_API_KEY</code>，或於 <code>app.py</code> 第 16 行填入你的金鑰。
+    <strong>尚未設定 TMDB API Key：</strong>請在 Render 的 <code>Environment Variables</code> 設定 <code>TMDB_API_KEY</code>，或於 <code>app.py</code> 第 17 行填入你的金鑰。
   </div>
   {% endif %}
 
@@ -849,12 +1178,17 @@ HTML_TEMPLATE = """
     {% if hero %}
     <section class="hero-banner" style="background-image: url('{{ hero.backdrop }}');">
       <div class="hero-overlay">
-        <span class="hero-tag">院線熱映焦點 • {{ hero.release_date }}</span>
+        <span class="hero-tag">院線熱映焦點 • {{ hero.release_date }} • {{ hero.watchers_label }}</span>
         <h1 class="hero-title">{{ hero.title }}</h1>
         <p class="hero-overview">{{ hero.overview }}</p>
-        <a href="/movie/{{ hero.id }}" class="btn-netflix">
-          ▶ 查看口碑與串流平台
-        </a>
+        <div class="d-flex flex-wrap gap-2">
+          <a href="/movie/{{ hero.id }}#ticketing" class="btn-ticket">
+            🎟️ 各地區購票與場次
+          </a>
+          <a href="/movie/{{ hero.id }}" class="btn-netflix">
+            ▶ 票房、口碑與串流
+          </a>
+        </div>
       </div>
     </section>
     {% endif %}
@@ -873,7 +1207,7 @@ HTML_TEMPLATE = """
             <span class="rating-pill">★ {{ m.rating }}</span>
           </div>
           <div class="movie-name">{{ m.title }}</div>
-          <div class="movie-year">{{ m.release_date }}</div>
+          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
         </a>
         {% endfor %}
       </div>
@@ -898,7 +1232,7 @@ HTML_TEMPLATE = """
           <span class="rating-pill">★ {{ m.rating }}</span>
         </div>
         <div class="movie-name">{{ m.title }}</div>
-        <div class="movie-year">{{ m.release_date }}</div>
+        <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
       </a>
       {% endfor %}
     </div>
@@ -908,14 +1242,14 @@ HTML_TEMPLATE = """
     </div>
     {% endif %}
 
-  <!-- ==================== 3. 開眼院線爬蟲與搜尋紀錄 ==================== -->
+  <!-- ==================== 3. 開眼院線爬蟲、各地區快速訂票與統計 ==================== -->
   {% elif page == 'theaters' %}
     <div class="detail-box mt-2">
       <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
         <h2 class="row-title mb-0">開眼電影網 • 台灣院線即時榜</h2>
         <span class="badge bg-danger bg-opacity-75">{{ theater_source }}</span>
       </div>
-      <p class="row-subtitle mb-3">點擊任意片名，即可一鍵查詢台灣影評與串流平台</p>
+      <p class="row-subtitle mb-3">點擊任意片名，即可查詢該片各地區購票引導、票房與影評</p>
       {% if theater_list %}
         <div class="d-flex flex-wrap gap-2">
           {% for title in theater_list %}
@@ -926,6 +1260,41 @@ HTML_TEMPLATE = """
         </div>
       {% else %}
         <p class="text-secondary small mb-0">目前暫無院線片單資料，請確認 API 金鑰設定後重新整理。</p>
+      {% endif %}
+    </div>
+
+    <div class="detail-box ticket-box">
+      <h3 class="row-title mb-1">全台各縣市即時場次與線上訂票入口</h3>
+      <p class="row-subtitle mb-3">依所在地區快速查詢當地戲院放映時刻表</p>
+      <div class="d-flex flex-wrap gap-2 mb-3">
+        {% for reg in regional_ticketing %}
+        <a href="{{ reg.atmovies_url }}" target="_blank" rel="noopener" class="provider-chip">
+          📍 {{ reg.name }}時刻表 ↗
+        </a>
+        {% endfor %}
+      </div>
+      <div class="small text-secondary">
+        通用快速訂票平台：
+        <a href="https://www.ezding.com.tw/" target="_blank" rel="noopener" class="text-warning fw-bold">ez訂跨影城選位 ↗</a> ｜
+        <a href="https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx" target="_blank" rel="noopener" class="text-light">威秀影城 ↗</a> ｜
+        <a href="https://www.showtimes.com.tw/" target="_blank" rel="noopener" class="text-light">秀泰影城 ↗</a> ｜
+        <a href="https://www.ambassador.com.tw/" target="_blank" rel="noopener" class="text-light">國賓影城 ↗</a> ｜
+        <a href="https://www.skcinemas.com/" target="_blank" rel="noopener" class="text-light">新光影城 ↗</a>
+      </div>
+    </div>
+
+    <div class="detail-box">
+      <h3 class="row-title mb-2">本站熱門觀看排行（SQLite 即時統計）</h3>
+      {% if top_viewed %}
+        <div class="d-flex flex-wrap gap-2">
+          {% for item in top_viewed %}
+          <a href="/movie/{{ item.id }}" class="provider-chip">
+            👁️ {{ item.title }} <span class="text-warning">({{ item.views }} 人觀看)</span>
+          </a>
+          {% endfor %}
+        </div>
+      {% else %}
+        <p class="text-secondary small mb-0">尚無瀏覽統計資料（點進任意電影詳情頁後，系統會自動累計觀看人數）。</p>
       {% endif %}
     </div>
 
@@ -942,20 +1311,127 @@ HTML_TEMPLATE = """
       {% endif %}
     </div>
 
-  <!-- ==================== 4. 電影詳情、預告片、串流與雙欄影評頁 ==================== -->
+  <!-- ==================== 4. 電影詳情、預告片、票房、地區購票與影評頁 ==================== -->
   {% elif page == 'detail' and movie %}
     <section class="hero-banner mt-2" style="background-image: url('{{ movie.backdrop }}'); min-height: 290px;">
       <div class="hero-overlay">
         <a href="javascript:history.back()" class="badge bg-dark text-light border border-secondary mb-2 px-2 py-1">← 返回</a>
+        {% if is_now_playing %}
+          <span class="badge bg-warning text-dark fw-bold mb-2 ms-1 px-2 py-1">🎟️ 台灣院線現正熱映中</span>
+        {% endif %}
         <h1 class="hero-title">{{ movie.title }}</h1>
-        <div class="small text-light opacity-75 mb-3">
+        <div class="small text-light opacity-75 mb-2">
           上映日期：{{ movie.release_date }} ｜ 片長：{{ movie.runtime }} 分鐘 ｜ TMDB 評分：★ {{ movie.rating }}
         </div>
-        <a href="{{ gimy_url }}" target="_blank" rel="noopener" class="btn-netflix">
-          ▶ 前往劇迷 Gimy 觀看
-        </a>
+        <div class="d-flex flex-wrap gap-2 mb-3">
+          <span class="stat-badge">👥 全球 {{ movie.vote_count_str }} 人觀看評價</span>
+          <span class="stat-badge">👁️ 本站累計 {{ local_views }} 人觀看</span>
+        </div>
+        <div class="d-flex flex-wrap gap-2">
+          {% if is_now_playing %}
+          <a href="#ticketing" class="btn-ticket">
+            🎟️ 地區購票與場次引導
+          </a>
+          {% endif %}
+          <a href="{{ gimy_url }}" target="_blank" rel="noopener" class="btn-netflix">
+            ▶ 前往劇迷 Gimy 觀看
+          </a>
+        </div>
       </div>
     </section>
+
+    <!-- 全球票房與製作成本卡片 -->
+    <div class="detail-box">
+      <div class="d-flex justify-content-between align-items-center mb-2">
+        <h2 class="row-title mb-0">全球票房與製作規模（TMDB 統計）</h2>
+        {% if movie.roi_label %}
+          <span class="badge bg-success bg-opacity-75">票房回收 {{ movie.roi_label }}</span>
+        {% endif %}
+      </div>
+      <div class="finance-grid">
+        <div class="finance-card">
+          <div class="finance-label">全球累計票房（Box Office）</div>
+          <div class="finance-val">{{ movie.revenue_str }}</div>
+        </div>
+        <div class="finance-card">
+          <div class="finance-label">電影製作預算（Budget）</div>
+          <div class="finance-val text-light">{{ movie.budget_str }}</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 現正熱映地區購票資訊與引導 -->
+    <div id="ticketing" class="detail-box {% if is_now_playing %}ticket-box{% endif %}">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
+        <h2 class="row-title mb-0">
+          {% if is_now_playing %}🎟️ 現正熱映 • 台灣各地區購票資訊與引導{% else %}🎟️ 台灣院線上映狀態與地區查詢{% endif %}
+        </h2>
+        {% if is_now_playing %}
+          <span class="badge bg-warning text-dark">院線熱映中</span>
+        {% else %}
+          <span class="badge bg-secondary">非首輪院線檔期</span>
+        {% endif %}
+      </div>
+
+      {% if is_now_playing %}
+        <p class="row-subtitle mb-2">請點選您所在的縣市，查看合作影城、票價參考並一鍵前往訂票：</p>
+
+        <!-- 地區切換按鈕列 -->
+        <div class="region-tabs mb-2" id="regionTabs">
+          {% for reg in regional_ticketing %}
+          <button
+            type="button"
+            class="region-btn {% if loop.first %}active{% endif %}"
+            data-region="{{ reg.key }}"
+            onclick="selectTicketRegion('{{ reg.key }}')"
+          >
+            {{ reg.name }}
+          </button>
+          {% endfor %}
+        </div>
+
+        <!-- 動態顯示選定地區的影城與購票連結 -->
+        <div class="bg-dark bg-opacity-75 border border-secondary border-opacity-50 rounded-3 p-3 mb-3">
+          <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-2">
+            <span class="fw-bold text-warning" id="regTitle">台北市 主要上映影城</span>
+            <span class="small text-light" id="regPrice">一般廳全票約 NT$330 – 400</span>
+          </div>
+          <div class="small text-light mb-2" id="regCinemas"></div>
+          <div class="small text-secondary mb-3" id="regTip"></div>
+
+          <div class="d-flex flex-wrap gap-2" id="regLinks"></div>
+        </div>
+
+        <!-- 購票三步驟引導 -->
+        <div class="row g-2">
+          <div class="col-12 col-md-4">
+            <div class="guide-step h-100">
+              <strong class="text-warning">步驟 1：查詢場次與廳別</strong><br>
+              點選上方地區「查詢本片即時時刻表」，確認 2D、IMAX 或杜比影院場次。
+            </div>
+          </div>
+          <div class="col-12 col-md-4">
+            <div class="guide-step h-100">
+              <strong class="text-warning">步驟 2：線上劃位與折抵</strong><br>
+              透過影城官網或「ez訂」線上選位，可搭配信用卡優惠或會員紅利折抵。
+            </div>
+          </div>
+          <div class="col-12 col-md-4">
+            <div class="guide-step h-100">
+              <strong class="text-warning">步驟 3：電子票券快速入場</strong><br>
+              憑手機 QR Code 直接驗票入場，或於開演前 30～40 分鐘至現場取票機領票。
+            </div>
+          </div>
+        </div>
+      {% else %}
+        <p class="small text-secondary mb-2">
+          本片目前非台灣首輪院線熱映檔期（可能已下檔或改於串流平台上架），建議直接查看下方「合法串流觀看管道」。
+        </p>
+        <a href="https://www.atmovies.com.tw/showtime/" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm">
+          查詢全台二輪與特映時刻表 ↗
+        </a>
+      {% endif %}
+    </div>
 
     <!-- 官方預告片播放器（YouTube 內嵌串流） -->
     <div class="detail-box">
@@ -968,7 +1444,8 @@ HTML_TEMPLATE = """
           <iframe
             src="https://www.youtube.com/embed/{{ trailer_key }}?rel=0"
             title="{{ movie.title }} 官方預告片"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
+            referrerpolicy="strict-origin-when-cross-origin"
+            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture; web-share"
             allowfullscreen
           ></iframe>
         </div>
@@ -985,7 +1462,7 @@ HTML_TEMPLATE = """
     <!-- 口碑綜合進度條與簡介 -->
     <div class="detail-box">
       <div class="d-flex justify-content-between align-items-center mb-1">
-        <span class="fw-bold small">影迷口碑綜合指數</span>
+        <span class="fw-bold small">影迷口碑綜合指數（基於 {{ movie.vote_count_str }} 位全球觀眾）</span>
         <span class="fw-bold text-warning">{{ score_percent }}%</span>
       </div>
       <div class="progress mb-3" style="height: 8px; background: #2a2a2a;">
@@ -1101,7 +1578,7 @@ HTML_TEMPLATE = """
             <span class="rating-pill">★ {{ m.rating }}</span>
           </div>
           <div class="movie-name">{{ m.title }}</div>
-          <div class="movie-year">{{ m.release_date }}</div>
+          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
         </a>
         {% endfor %}
       </div>
@@ -1122,11 +1599,47 @@ HTML_TEMPLATE = """
             <span class="rating-pill">★ {{ m.rating }}</span>
           </div>
           <div class="movie-name">{{ m.title }}</div>
-          <div class="movie-year">{{ m.release_date }}</div>
+          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
         </a>
         {% endfor %}
       </div>
     </section>
+    {% endif %}
+
+    {% if is_now_playing %}
+    <script>
+      const REGION_DATA = {{ regional_ticketing_json | safe }};
+      const MOVIE_TITLE = {{ movie_title_json | safe }};
+
+      function selectTicketRegion(regionKey) {
+        const reg = REGION_DATA.find(item => item.key === regionKey) || REGION_DATA[0];
+        if (!reg) return;
+
+        document.querySelectorAll('#regionTabs .region-btn').forEach(btn => {
+          btn.classList.toggle('active', btn.getAttribute('data-region') === reg.key);
+        });
+
+        document.getElementById('regTitle').textContent = reg.name + ' 主要上映影城';
+        document.getElementById('regPrice').textContent = reg.price_range;
+        document.getElementById('regCinemas').innerHTML =
+          '<strong>代表影城據點：</strong>' + reg.cinemas.join('、');
+        document.getElementById('regTip').innerHTML = '💡 <strong>購票提示：</strong>' + reg.tip;
+
+        const liveShowtimeQuery = encodeURIComponent(MOVIE_TITLE + ' ' + reg.name + ' 電影時刻表 訂票');
+        let linksHtml =
+          `<a href="https://www.google.com/search?q=${liveShowtimeQuery}" target="_blank" rel="noopener" class="btn btn-warning btn-sm fw-bold">🔍 查詢「${MOVIE_TITLE}」${reg.name}即時場次 ↗</a>` +
+          `<a href="${reg.atmovies_url}" target="_blank" rel="noopener" class="btn btn-outline-light btn-sm">開眼${reg.name}時刻表 ↗</a>`;
+
+        reg.booking_links.forEach(link => {
+          linksHtml += `<a href="${link.url}" target="_blank" rel="noopener" class="btn btn-outline-secondary text-light btn-sm">${link.name} ↗</a>`;
+        });
+        document.getElementById('regLinks').innerHTML = linksHtml;
+      }
+
+      document.addEventListener('DOMContentLoaded', () => {
+        selectTicketRegion('taipei');
+      });
+    </script>
     {% endif %}
   {% endif %}
 
@@ -1165,6 +1678,7 @@ def index():
     if tab == "theaters":
         theater_list, theater_source = crawl_atmovies_now_playing()
         recent_searches = get_recent_searches()
+        top_viewed = get_top_viewed_movies()
         return render_template_string(
             HTML_TEMPLATE,
             page="theaters",
@@ -1173,6 +1687,8 @@ def index():
             query="",
             theater_list=theater_list,
             theater_source=theater_source,
+            regional_ticketing=TAIWAN_REGIONAL_TICKETING,
+            top_viewed=top_viewed,
             recent_searches=recent_searches,
             api_key_missing=api_key_missing,
         )
@@ -1238,6 +1754,29 @@ def movie_detail(movie_id: int):
 
     title = data.get("title") or data.get("original_title", "未命名電影")
     rating = round(float(data.get("vote_average", 0)), 1)
+    vote_count = int(data.get("vote_count") or 0)
+    revenue = int(data.get("revenue") or 0)
+    budget = int(data.get("budget") or 0)
+    rel_date = data.get("release_date") or ""
+    local_views = record_movie_view(movie_id, title)
+
+    # 判定是否為台灣院線現正熱映中（比對 TMDB 台灣現正熱映片單或上映 75 天內）
+    now_playing_raw = tmdb_get("/movie/now_playing", {"region": "TW", "page": 1}).get("results", [])
+    now_playing_ids = {m.get("id") for m in now_playing_raw if m.get("id")}
+    is_recent_release = False
+    if rel_date:
+        try:
+            days_since = (date.today() - date.fromisoformat(rel_date)).days
+            if 0 <= days_since <= 75:
+                is_recent_release = True
+        except ValueError:
+            pass
+    is_now_playing = (movie_id in now_playing_ids) or is_recent_release
+
+    roi_label = ""
+    if budget > 0 and revenue > 0:
+        roi_label = f"{revenue / budget:.1f} 倍"
+
     movie = {
         "id": data["id"],
         "title": title,
@@ -1248,7 +1787,12 @@ def movie_detail(movie_id: int):
             else (f"{IMG_BASE}{data['poster_path']}" if data.get("poster_path") else "")
         ),
         "rating": rating,
-        "release_date": data.get("release_date") or "未知",
+        "vote_count": vote_count,
+        "vote_count_str": f"{vote_count:,}",
+        "revenue_str": format_box_office_usd(revenue),
+        "budget_str": format_box_office_usd(budget),
+        "roi_label": roi_label,
+        "release_date": rel_date or "未知",
         "runtime": data.get("runtime") or "未知",
     }
 
@@ -1287,6 +1831,11 @@ def movie_detail(movie_id: int):
         selected_genre=None,
         query="",
         movie=movie,
+        is_now_playing=is_now_playing,
+        regional_ticketing=TAIWAN_REGIONAL_TICKETING,
+        regional_ticketing_json=json.dumps(TAIWAN_REGIONAL_TICKETING, ensure_ascii=False),
+        movie_title_json=json.dumps(title, ensure_ascii=False),
+        local_views=local_views,
         trailer_key=trailer_key,
         yt_search_url=yt_search_url,
         providers=providers,
