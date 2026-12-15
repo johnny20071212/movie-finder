@@ -2,21 +2,37 @@ import json
 import os
 import re
 import sqlite3
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from urllib.parse import quote
 
 import requests
 from bs4 import BeautifulSoup
-from flask import Flask, render_template_string, request
+from flask import Flask, redirect, render_template_string, request
+
+try:
+    import psycopg2
+
+    HAS_PSYCOPG2 = True
+except ImportError:
+    HAS_PSYCOPG2 = False
 
 app = Flask(__name__)
 
 # ==========================================
-# 1. API 與外部串流連結設定
+# 1. API 金鑰與雲端資料庫連線設定
 # ==========================================
-TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "23006828f109f93ed556370cca07abe7")
-# 預設留空：自動透過 Google 搜尋最新可用劇迷網址（略過電信商網域封鎖）；亦可於 Render 環境變數設定 GIMY_DOMAIN
+TMDB_API_KEY = os.environ.get("TMDB_API_KEY", "23006828f109f93ed556370cca07abe7").strip()
+OMDB_API_KEY = os.environ.get("OMDB_API_KEY", "").strip()
+YOUTUBE_API_KEY = os.environ.get("AIzaSyB1Z4Im7Eypx5RzqBV7qqFUqIfHbHIw6WA", "").strip()
+RAW_DATABASE_URL = os.environ.get("postgresql://neondb_owner:npg_PuVZMOa0fCj7@ep-royal-base-bdjnjofk-pooler.c-8.us-east-2.aws.neon.tech/neondb?sslmode=require&channel_binding=require", "").strip()
 GIMY_DOMAIN = os.environ.get("GIMY_DOMAIN", "").strip().rstrip("/")
+
+if RAW_DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + RAW_DATABASE_URL[len("postgres://") :]
+else:
+    DATABASE_URL = RAW_DATABASE_URL
+
+USE_POSTGRES = bool(DATABASE_URL and HAS_PSYCOPG2)
 
 TMDB_BASE = "https://api.themoviedb.org/3"
 IMG_BASE = "https://image.tmdb.org/t/p/w500"
@@ -55,7 +71,19 @@ ZH_TW_GENRE_MAP = {
     37: "西部",
 }
 
-# 台灣各地區影城與購票資訊資料庫
+# 各大連鎖影城線上訂票直達網址對照表
+BOOKING_CHAIN_URLS = {
+    "ezding": "https://www.ezding.com.tw/",
+    "vieshow": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx",
+    "showtime": "https://www.showtimes.com.tw/",
+    "ambassador": "https://www.ambassador.com.tw/",
+    "skcinemas": "https://www.skcinemas.com/",
+    "miramar": "https://www.miramarcinemas.tw/",
+    "in89": "https://www.in89cinemax.com/",
+    "atmovies": "https://www.atmovies.com.tw/showtime/",
+}
+
+# 台灣各地區影城與直接購票設定
 TAIWAN_REGIONAL_TICKETING = [
     {
         "key": "taipei",
@@ -69,14 +97,15 @@ TAIWAN_REGIONAL_TICKETING = [
             "台北天母新光影城",
             "西門 in89 豪華影城",
         ],
-        "tip": "週末黃金時段建議提前 2～3 天劃位；威秀影城固定於每週三中午 12:00～18:00 開放週五起一週新場次。",
+        "tip": "點下方任一按鈕即直接進入該影城線上訂票系統，並自動複製片名。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a02/",
-        "booking_links": [
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
-            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
-            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
+        "chains": [
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "showtime", "name": "秀泰影城直接購票"},
+            {"id": "ambassador", "name": "國賓影城直接購票"},
+            {"id": "skcinemas", "name": "新光影城直接購票"},
+            {"id": "miramar", "name": "美麗華影城直接購票"},
         ],
     },
     {
@@ -89,13 +118,13 @@ TAIWAN_REGIONAL_TICKETING = [
             "板橋秀泰 / 樹林秀泰 / 土城秀泰",
             "新莊晶冠國賓影城 / 淡水禮萊國賓",
         ],
-        "tip": "板橋大遠百 IMAX 與林口三井 4DX 為熱門特殊廳，建議先用線上訂票查詢剩餘座位再出發。",
+        "tip": "板橋大遠百 IMAX 與林口三井 4DX 建議直接透過威秀或 ez訂 線上選位。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a02/",
-        "booking_links": [
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
-            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        "chains": [
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "showtime", "name": "秀泰影城直接購票"},
+            {"id": "ambassador", "name": "國賓影城直接購票"},
         ],
     },
     {
@@ -109,13 +138,14 @@ TAIWAN_REGIONAL_TICKETING = [
             "中壢大江星橋國際影城",
             "桃園 in89 統領影城",
         ],
-        "tip": "青埔新光影城支援 ez訂 跨平台選位與多家信用卡紅利折抵；加入國賓 A+ 會員可享不限時段優惠票價。",
+        "tip": "青埔新光影城支援 ez訂 跨平台選位與多家信用卡紅利折抵。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a03/",
-        "booking_links": [
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
-            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        "chains": [
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
+            {"id": "skcinemas", "name": "新光影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "ambassador", "name": "國賓影城直接購票"},
+            {"id": "in89", "name": "in89 豪華影城購票"},
         ],
     },
     {
@@ -128,11 +158,11 @@ TAIWAN_REGIONAL_TICKETING = [
             "竹北百老匯影城",
             "苗栗頭份尚順威秀影城",
         ],
-        "tip": "巨城威秀假日人潮密集，建議透過威秀官方 App 線上購票，開演前直接掃描電子票券 QR Code 進場免排隊。",
+        "tip": "巨城威秀假日場次熱門，建議直接進入威秀訂票系統劃位並取電子票 QR Code。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a35/",
-        "booking_links": [
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
+        "chains": [
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
         ],
     },
     {
@@ -146,13 +176,14 @@ TAIWAN_REGIONAL_TICKETING = [
             "台中中港新光影城",
             "台中豐原 in89 豪華影城",
         ],
-        "tip": "新光影城與秀泰影城線上訂位後，若未取電子票需於開演前 30～40 分鐘至現場取票機完成領票。",
+        "tip": "支援威秀、秀泰、新光與 ez訂 線上即時選位，開演前掃碼即可快速進場。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a04/",
-        "booking_links": [
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
-            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
+        "chains": [
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "showtime", "name": "秀泰影城直接購票"},
+            {"id": "skcinemas", "name": "新光影城直接購票"},
+            {"id": "in89", "name": "in89 豪華影城購票"},
         ],
     },
     {
@@ -166,14 +197,14 @@ TAIWAN_REGIONAL_TICKETING = [
             "台南西門新光影城",
             "台南國賓影城",
         ],
-        "tip": "台南國賓影城與南紡威秀場次選擇豐富，開車前往可留意百貨消費與電影票根停車折抵優惠。",
+        "tip": "台南五大連鎖影城皆支援線上劃位購票，點下方按鈕可直接選廳訂票。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a06/",
-        "booking_links": [
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
-            {"name": "新光影城訂票", "url": "https://www.skcinemas.com/"},
-            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
+        "chains": [
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "ambassador", "name": "國賓影城直接購票"},
+            {"id": "skcinemas", "name": "新光影城直接購票"},
+            {"id": "showtime", "name": "秀泰影城直接購票"},
         ],
     },
     {
@@ -186,13 +217,14 @@ TAIWAN_REGIONAL_TICKETING = [
             "高雄義大國賓 / 草衙道 SKM Park 國賓",
             "高雄大立 in89 豪華影城",
         ],
-        "tip": "夢時代秀泰與大遠百威秀提供多款特殊巨幕與震動座椅影廳，訂票前請確認廳別與票價差異。",
+        "tip": "夢時代秀泰與大遠百威秀提供特殊巨幕與 4DX 影廳，可透過下方連結直接劃位。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/a07/",
-        "booking_links": [
-            {"name": "ez訂 跨影城選位", "url": "https://www.ezding.com.tw/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
-            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        "chains": [
+            {"id": "ezding", "name": "ez訂 跨影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "showtime", "name": "秀泰影城直接購票"},
+            {"id": "ambassador", "name": "國賓影城直接購票"},
+            {"id": "in89", "name": "in89 豪華影城購票"},
         ],
     },
     {
@@ -206,100 +238,211 @@ TAIWAN_REGIONAL_TICKETING = [
             "台東秀泰影城",
             "屏東環球國賓影城 / 澎湖・金門 in89 影城",
         ],
-        "tip": "非六都縣市每日放映場次較精簡，出發前務必先透過開眼時刻表或影城官網確認當日場次。",
+        "tip": "可直接點選所在縣市對應影城訂票系統，或開啟全台地區場次表查詢。",
         "atmovies_url": "https://www.atmovies.com.tw/showtime/",
-        "booking_links": [
-            {"name": "開眼全台地區時刻表", "url": "https://www.atmovies.com.tw/showtime/"},
-            {"name": "秀泰影城訂票", "url": "https://www.showtimes.com.tw/"},
-            {"name": "威秀影城訂票", "url": "https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx"},
-            {"name": "國賓影城訂票", "url": "https://www.ambassador.com.tw/"},
+        "chains": [
+            {"id": "showtime", "name": "秀泰影城直接購票"},
+            {"id": "vieshow", "name": "威秀影城直接購票"},
+            {"id": "ambassador", "name": "國賓影城直接購票"},
+            {"id": "in89", "name": "in89 豪華影城購票"},
+            {"id": "atmovies", "name": "開眼全台場次表"},
         ],
     },
 ]
 
 
 # ==========================================
-# 2. SQLite 資料庫初始化、快取與觀看次數統計
+# 2. 雙引擎資料庫層（PostgreSQL 雲端永久庫 / SQLite 自動備援）
 # ==========================================
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
+def get_db_connection():
+    if USE_POSTGRES:
+        return psycopg2.connect(DATABASE_URL)
+    return sqlite3.connect(DB_PATH)
+
+
+def sql_adapt(query: str) -> str:
+    return query.replace("?", "%s") if USE_POSTGRES else query
+
+
+def db_fetchall(query: str, params=()):
+    conn = get_db_connection()
     c = conn.cursor()
-    c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS search_history (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            query TEXT NOT NULL,
-            searched_at TEXT NOT NULL
+    c.execute(sql_adapt(query), params)
+    rows = c.fetchall()
+    conn.close()
+    return rows
+
+
+def db_fetchone(query: str, params=()):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(sql_adapt(query), params)
+    row = c.fetchone()
+    conn.close()
+    return row
+
+
+def db_execute(query: str, params=()):
+    conn = get_db_connection()
+    c = conn.cursor()
+    c.execute(sql_adapt(query), params)
+    conn.commit()
+    conn.close()
+
+
+def init_db():
+    conn = get_db_connection()
+    c = conn.cursor()
+    if USE_POSTGRES:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS search_history (
+                id SERIAL PRIMARY KEY,
+                query TEXT NOT NULL,
+                searched_at TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS review_cache (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            movie_title TEXT NOT NULL,
-            source TEXT NOT NULL,
-            title TEXT NOT NULL,
-            snippet TEXT,
-            url TEXT NOT NULL,
-            created_at TEXT NOT NULL
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_cache (
+                id SERIAL PRIMARY KEY,
+                movie_title TEXT NOT NULL,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                snippet TEXT,
+                url TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    c.execute(
-        """
-        CREATE TABLE IF NOT EXISTS movie_views (
-            movie_id INTEGER PRIMARY KEY,
-            title TEXT NOT NULL,
-            poster_path TEXT DEFAULT '',
-            views INTEGER NOT NULL DEFAULT 1,
-            updated_at TEXT NOT NULL
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movie_views (
+                movie_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                poster_path TEXT DEFAULT '',
+                views INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    try:
-        c.execute("ALTER TABLE movie_views ADD COLUMN poster_path TEXT DEFAULT ''")
-    except sqlite3.OperationalError:
-        pass
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS external_metrics_cache (
+                movie_id INTEGER PRIMARY KEY,
+                imdb_rating TEXT DEFAULT '',
+                imdb_votes TEXT DEFAULT '',
+                yt_views TEXT DEFAULT '',
+                yt_likes TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tfai_box_office (
+                norm_title TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                weekly_tickets BIGINT DEFAULT 0,
+                total_tickets BIGINT DEFAULT 0,
+                total_box_office_twd BIGINT DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+    else:
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS search_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                query TEXT NOT NULL,
+                searched_at TEXT NOT NULL
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS review_cache (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                movie_title TEXT NOT NULL,
+                source TEXT NOT NULL,
+                title TEXT NOT NULL,
+                snippet TEXT,
+                url TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS movie_views (
+                movie_id INTEGER PRIMARY KEY,
+                title TEXT NOT NULL,
+                poster_path TEXT DEFAULT '',
+                views INTEGER NOT NULL DEFAULT 1,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        try:
+            c.execute("ALTER TABLE movie_views ADD COLUMN poster_path TEXT DEFAULT ''")
+        except sqlite3.OperationalError:
+            pass
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS external_metrics_cache (
+                movie_id INTEGER PRIMARY KEY,
+                imdb_rating TEXT DEFAULT '',
+                imdb_votes TEXT DEFAULT '',
+                yt_views TEXT DEFAULT '',
+                yt_likes TEXT DEFAULT '',
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        c.execute(
+            """
+            CREATE TABLE IF NOT EXISTS tfai_box_office (
+                norm_title TEXT PRIMARY KEY,
+                title TEXT NOT NULL,
+                weekly_tickets INTEGER DEFAULT 0,
+                total_tickets INTEGER DEFAULT 0,
+                total_box_office_twd INTEGER DEFAULT 0,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
     conn.commit()
     conn.close()
 
 
 def record_movie_view(movie_id: int, title: str, poster_path: str = "") -> int:
-    """累加並回傳該部電影在本站的瀏覽觀看次數"""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT views, poster_path FROM movie_views WHERE movie_id = ?", (movie_id,))
-    row = c.fetchone()
+    row = db_fetchone("SELECT views, poster_path FROM movie_views WHERE movie_id = ?", (movie_id,))
     if row:
         new_views = int(row[0]) + 1
         final_poster = poster_path or (row[1] or "")
-        c.execute(
+        db_execute(
             "UPDATE movie_views SET title = ?, poster_path = ?, views = ?, updated_at = ? WHERE movie_id = ?",
             (title, final_poster, new_views, now_str, movie_id),
         )
     else:
         new_views = 1
-        c.execute(
+        db_execute(
             "INSERT INTO movie_views (movie_id, title, poster_path, views, updated_at) VALUES (?, ?, ?, ?, ?)",
             (movie_id, title, poster_path or "", new_views, now_str),
         )
-    conn.commit()
-    conn.close()
     return new_views
 
 
 def get_top_viewed_movies(limit: int = 10):
-    """取得本站瀏覽觀看人數最多的電影排行"""
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute(
+    raw_rows = db_fetchall(
         "SELECT movie_id, title, poster_path, views FROM movie_views ORDER BY views DESC, updated_at DESC LIMIT ?",
         (limit,),
     )
     rows = []
-    for r in c.fetchall():
+    for r in raw_rows:
         p_path = r[2] or ""
         rows.append(
             {
@@ -309,44 +452,301 @@ def get_top_viewed_movies(limit: int = 10):
                 "views": r[3],
             }
         )
-    conn.close()
     return rows
 
 
 def save_search_history(query: str):
     if not query or not query.strip():
         return
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("DELETE FROM search_history WHERE query = ?", (query.strip(),))
-    c.execute(
+    clean_q = query.strip()
+    db_execute("DELETE FROM search_history WHERE query = ?", (clean_q,))
+    db_execute(
         "INSERT INTO search_history (query, searched_at) VALUES (?, ?)",
-        (query.strip(), datetime.now().strftime("%Y-%m-%d %H:%M")),
+        (clean_q, datetime.now().strftime("%Y-%m-%d %H:%M")),
     )
-    conn.commit()
-    conn.close()
 
 
 def get_recent_searches(limit: int = 8):
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute("SELECT query FROM search_history ORDER BY id DESC LIMIT ?", (limit,))
-    rows = [r[0] for r in c.fetchall()]
-    conn.close()
-    return rows
+    rows = db_fetchall("SELECT query FROM search_history ORDER BY id DESC LIMIT ?", (limit,))
+    return [r[0] for r in rows]
 
 
 # ==========================================
-# 3. 台灣電影網站爬蟲模組（開眼 / 電影神搜 / 雀雀看電影）
+# 3. 國家電影及視聽文化中心（TFAI）台灣真實院線購票人次與票房模組
+# ==========================================
+def normalize_movie_title(text: str) -> str:
+    return re.sub(r"[\s:：\-－・·!！?？「」『』（）()、,，.。]+", "", text or "").lower()
+
+
+def parse_int_safe(val_str: str) -> int:
+    digits = re.sub(r"[^\d]", "", str(val_str or ""))
+    return int(digits) if digits else 0
+
+
+def sync_tfai_box_office():
+    """從國家電影及視聽文化中心（boxofficetw.tfai.org.tw）擷取台灣真實院線購票人次與票房並快取"""
+    latest = db_fetchone("SELECT updated_at FROM tfai_box_office LIMIT 1")
+    if latest and latest[0]:
+        try:
+            last_dt = datetime.strptime(latest[0], "%Y-%m-%d %H:%M")
+            if datetime.now() - last_dt < timedelta(hours=12):
+                return
+        except ValueError:
+            pass
+
+    target_urls = [
+        "https://boxofficetw.tfai.org.tw/stat/qbd",
+        "https://boxofficetw.tfai.org.tw/",
+    ]
+    parsed_items = []
+    for url in target_urls:
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=6)
+            resp.encoding = "utf-8"
+            if resp.status_code != 200:
+                continue
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for tr in soup.select("table tr"):
+                cells = [re.sub(r"\s+", " ", td.get_text(strip=True)) for td in tr.select("td")]
+                if len(cells) < 5:
+                    continue
+                title_idx = None
+                for idx, cell in enumerate(cells[:4]):
+                    if cell and not cell.isdigit() and len(cell) >= 2 and not cell.isascii():
+                        title_idx = idx
+                        break
+                if title_idx is None:
+                    continue
+                movie_name = cells[title_idx]
+                numeric_vals = [parse_int_safe(c) for c in cells[title_idx + 1 :] if parse_int_safe(c) > 0]
+                if len(numeric_vals) >= 2:
+                    if len(numeric_vals) >= 4:
+                        weekly_tickets = numeric_vals[0]
+                        total_tickets = numeric_vals[2]
+                        total_box_office = numeric_vals[3]
+                    else:
+                        weekly_tickets = numeric_vals[0]
+                        total_tickets = numeric_vals[0]
+                        total_box_office = numeric_vals[-1]
+
+                    if total_box_office < total_tickets:
+                        total_tickets, total_box_office = total_box_office, total_tickets
+
+                    parsed_items.append(
+                        {
+                            "norm_title": normalize_movie_title(movie_name),
+                            "title": movie_name,
+                            "weekly_tickets": weekly_tickets,
+                            "total_tickets": total_tickets,
+                            "total_box_office_twd": total_box_office,
+                        }
+                    )
+            if parsed_items:
+                break
+        except Exception:
+            continue
+
+    if parsed_items:
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+        db_execute("DELETE FROM tfai_box_office")
+        for item in parsed_items:
+            if not item["norm_title"]:
+                continue
+            db_execute(
+                """
+                INSERT INTO tfai_box_office
+                (norm_title, title, weekly_tickets, total_tickets, total_box_office_twd, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    item["norm_title"],
+                    item["title"],
+                    item["weekly_tickets"],
+                    item["total_tickets"],
+                    item["total_box_office_twd"],
+                    now_str,
+                ),
+            )
+
+
+def get_tfai_lookup_map():
+    """取得台灣真實購票人次快速對照表（供首頁與院線榜海報卡直接顯示）"""
+    sync_tfai_box_office()
+    rows = db_fetchall("SELECT norm_title, total_tickets FROM tfai_box_office")
+    lookup = {}
+    for r in rows:
+        nt = r[0]
+        tickets = int(r[1] or 0)
+        if not nt or tickets <= 0:
+            continue
+        if tickets >= 10000:
+            lookup[nt] = f"購票 {tickets / 10000:.1f}萬人次"
+        else:
+            lookup[nt] = f"購票 {tickets:,}人次"
+    return lookup
+
+
+def get_tfai_movie_stats(movie_title: str):
+    """查詢該片於台灣國家電影及視聽文化中心的真實購票人次與累計票房"""
+    sync_tfai_box_office()
+    nt = normalize_movie_title(movie_title)
+    if not nt:
+        return None
+
+    row = db_fetchone(
+        "SELECT title, weekly_tickets, total_tickets, total_box_office_twd, updated_at FROM tfai_box_office WHERE norm_title = ?",
+        (nt,),
+    )
+    if not row:
+        all_rows = db_fetchall(
+            "SELECT norm_title, title, weekly_tickets, total_tickets, total_box_office_twd, updated_at FROM tfai_box_office"
+        )
+        for r in all_rows:
+            if r[0] and (nt in r[0] or r[0] in nt):
+                row = (r[1], r[2], r[3], r[4], r[5])
+                break
+
+    if not row:
+        return None
+
+    total_tickets = int(row[2] or 0)
+    total_twd = int(row[3] or 0)
+    if total_tickets >= 10000:
+        tickets_str = f"{total_tickets / 10000:.2f} 萬人次（{total_tickets:,} 張票）"
+    else:
+        tickets_str = f"{total_tickets:,} 人次"
+
+    if total_twd >= 100_000_000:
+        twd_str = f"NT${total_twd / 100_000_000:.2f} 億元"
+    elif total_twd >= 10_000:
+        twd_str = f"NT${total_twd / 10_000:,.1f} 萬元"
+    else:
+        twd_str = f"NT${total_twd:,}"
+
+    return {
+        "matched_title": row[0],
+        "tickets_str": tickets_str,
+        "box_office_twd_str": twd_str,
+        "updated_at": row[4],
+    }
+
+
+# ==========================================
+# 4. IMDb（OMDb API）與 YouTube 官方預告片真實觀看次數模組
+# ==========================================
+def format_cn_views(count_val: int) -> str:
+    if count_val >= 100_000_000:
+        return f"{count_val / 100_000_000:.2f} 億"
+    if count_val >= 10_000:
+        return f"{count_val / 10_000:.1f} 萬"
+    return f"{count_val:,}"
+
+
+def get_external_audience_metrics(movie_id: int, imdb_id: str, trailer_key: str):
+    """取得 IMDb 全球評分人數（OMDb API）與 YouTube 官方預告片真實觀看次數"""
+    cached = db_fetchone(
+        "SELECT imdb_rating, imdb_votes, yt_views, yt_likes, updated_at FROM external_metrics_cache WHERE movie_id = ?",
+        (movie_id,),
+    )
+    if cached and cached[4]:
+        try:
+            last_dt = datetime.strptime(cached[4], "%Y-%m-%d %H:%M")
+            if datetime.now() - last_dt < timedelta(hours=24):
+                has_needed_imdb = (not OMDB_API_KEY) or bool(cached[1])
+                has_needed_yt = (not YOUTUBE_API_KEY) or (not trailer_key) or bool(cached[2])
+                if has_needed_imdb and has_needed_yt:
+                    return {
+                        "imdb_rating": cached[0] or "",
+                        "imdb_votes": cached[1] or "",
+                        "yt_views": cached[2] or "",
+                        "yt_likes": cached[3] or "",
+                    }
+        except ValueError:
+            pass
+
+    imdb_rating = cached[0] if cached else ""
+    imdb_votes = cached[1] if cached else ""
+    yt_views = cached[2] if cached else ""
+    yt_likes = cached[3] if cached else ""
+
+    if OMDB_API_KEY and imdb_id and not imdb_votes:
+        try:
+            resp = requests.get(
+                "https://www.omdbapi.com/",
+                params={"i": imdb_id, "apikey": OMDB_API_KEY},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                odata = resp.json()
+                raw_rating = odata.get("imdbRating", "")
+                raw_votes = odata.get("imdbVotes", "")
+                if raw_rating and raw_rating != "N/A":
+                    imdb_rating = raw_rating
+                if raw_votes and raw_votes != "N/A":
+                    votes_int = parse_int_safe(raw_votes)
+                    if votes_int > 0:
+                        imdb_votes = f"{format_cn_views(votes_int)}人（{votes_int:,}）"
+        except Exception:
+            pass
+
+    if YOUTUBE_API_KEY and trailer_key and not yt_views:
+        try:
+            resp = requests.get(
+                "https://www.googleapis.com/youtube/v3/videos",
+                params={"part": "statistics", "id": trailer_key, "key": YOUTUBE_API_KEY},
+                timeout=5,
+            )
+            if resp.status_code == 200:
+                items = resp.json().get("items", [])
+                if items:
+                    stats = items[0].get("statistics", {})
+                    v_int = parse_int_safe(stats.get("viewCount", "0"))
+                    l_int = parse_int_safe(stats.get("likeCount", "0"))
+                    if v_int > 0:
+                        yt_views = f"{format_cn_views(v_int)}次觀看（{v_int:,}）"
+                    if l_int > 0:
+                        yt_likes = f"{format_cn_views(l_int)}讚"
+        except Exception:
+            pass
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
+    if cached:
+        db_execute(
+            """
+            UPDATE external_metrics_cache
+            SET imdb_rating = ?, imdb_votes = ?, yt_views = ?, yt_likes = ?, updated_at = ?
+            WHERE movie_id = ?
+            """,
+            (imdb_rating, imdb_votes, yt_views, yt_likes, now_str, movie_id),
+        )
+    else:
+        db_execute(
+            """
+            INSERT INTO external_metrics_cache (movie_id, imdb_rating, imdb_votes, yt_views, yt_likes, updated_at)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (movie_id, imdb_rating, imdb_votes, yt_views, yt_likes, now_str),
+        )
+
+    return {
+        "imdb_rating": imdb_rating,
+        "imdb_votes": imdb_votes,
+        "yt_views": yt_views,
+        "yt_likes": yt_likes,
+    }
+
+
+# ==========================================
+# 5. 台灣電影網站爬蟲模組（開眼 / 電影神搜 / 雀雀看電影）
 # ==========================================
 def crawl_atmovies_now_playing():
-    """爬取開眼電影網台灣院線現正熱映片單；若海外機房 IP 被擋則自動切換台灣院線備援片單"""
     urls = [
         "https://www.atmovies.com.tw/movie/now/",
         "http://www.atmovies.com.tw/movie/now/",
     ]
     ignore_words = {"時刻表", "預告片", "劇照", "更多", "首頁", "排行", "本週新片", "即將上映", "二輪電影"}
     titles = []
+    title_links = {}
 
     for url in urls:
         try:
@@ -359,6 +759,7 @@ def crawl_atmovies_now_playing():
             soup = BeautifulSoup(resp.text, "html.parser")
             for a in soup.select("ul.filmListAll li a, .filmtitle a, a[href*='/movie/f']"):
                 name = re.sub(r"\s+", " ", a.get_text(strip=True))
+                href = a.get("href", "").strip()
                 if (
                     name
                     and 2 <= len(name) <= 30
@@ -367,10 +768,14 @@ def crawl_atmovies_now_playing():
                     and name not in titles
                 ):
                     titles.append(name)
+                    if href.startswith("/movie/"):
+                        title_links[name] = f"https://www.atmovies.com.tw{href}"
+                    elif href.startswith("http"):
+                        title_links[name] = href
                 if len(titles) >= 24:
                     break
             if titles:
-                return titles, "開眼電影網（@movies）即時爬蟲"
+                return titles, "開眼電影網（@movies）即時爬蟲", title_links
         except Exception:
             continue
 
@@ -384,31 +789,28 @@ def crawl_atmovies_now_playing():
         if len(titles) >= 20:
             break
 
-    return titles, "台灣院線現正熱映（雲端主機跨境自動備援）"
+    return titles, "台灣院線現正熱映（雲端主機跨境自動備援）", title_links
 
 
 def get_theater_showcase_data():
-    """將開眼電影網院線片單配對 TMDB 海報、評分與劇照，打造與首頁一致的視覺呈現"""
-    titles, theater_source = crawl_atmovies_now_playing()
+    titles, theater_source, _ = crawl_atmovies_now_playing()
+    tfai_map = get_tfai_lookup_map()
 
     raw_p1 = tmdb_get("/movie/now_playing", {"region": "TW", "page": 1}).get("results", [])
     raw_p2 = tmdb_get("/movie/now_playing", {"region": "TW", "page": 2}).get("results", [])
-    tw_pool = format_movies(raw_p1 + raw_p2, only_released=True)
+    tw_pool = format_movies(raw_p1 + raw_p2, only_released=True, is_theater=True, tfai_map=tfai_map)
 
-    def norm_title(text: str) -> str:
-        return re.sub(r"[\s:：\-－・·!！?？「」『』（）()]+", "", text).lower()
-
-    pool_by_norm = {norm_title(m["title"]): m for m in tw_pool}
+    pool_by_norm = {normalize_movie_title(m["title"]): m for m in tw_pool}
     matched_movies = []
     seen_ids = set()
     unmatched_titles = []
 
     for raw_t in titles:
-        nt = norm_title(raw_t)
+        nt = normalize_movie_title(raw_t)
         found = pool_by_norm.get(nt)
         if not found and nt:
             for cand in tw_pool:
-                cn = norm_title(cand["title"])
+                cn = normalize_movie_title(cand["title"])
                 if cn and (nt in cn or cn in nt):
                     found = cand
                     break
@@ -417,23 +819,24 @@ def get_theater_showcase_data():
             s_raw = tmdb_get(
                 "/search/movie", {"query": raw_t, "include_adult": "false"}
             ).get("results", [])
-            s_list = format_movies(s_raw, only_released=False)
+            s_list = format_movies(s_raw, only_released=False, is_theater=True, tfai_map=tfai_map)
             if s_list:
                 found = s_list[0]
 
         if found:
             if found["id"] not in seen_ids:
                 seen_ids.add(found["id"])
+                found["is_theater"] = True
                 matched_movies.append(found)
         else:
             unmatched_titles.append(raw_t)
 
-    # 若配對數量不足，自動由台灣院線現正熱映片單補足，維持海報牆豐富度
     for cand in tw_pool:
         if len(matched_movies) >= 18:
             break
         if cand["id"] not in seen_ids:
             seen_ids.add(cand["id"])
+            cand["is_theater"] = True
             matched_movies.append(cand)
 
     theater_hero = matched_movies[0] if matched_movies else None
@@ -441,7 +844,6 @@ def get_theater_showcase_data():
 
 
 def crawl_agentm_reviews(movie_title: str):
-    """爬取【電影神搜】相關影評與專題文章"""
     results = []
     try:
         search_url = f"https://news.agentm.tw/?s={quote(movie_title)}"
@@ -474,7 +876,6 @@ def crawl_agentm_reviews(movie_title: str):
 
 
 def crawl_cheercuu_reviews(movie_title: str):
-    """爬取【雀雀看電影】影評文章"""
     results = []
     try:
         search_url = f"https://cheercuu.com/?s={quote(movie_title)}"
@@ -507,16 +908,11 @@ def crawl_cheercuu_reviews(movie_title: str):
 
 
 def get_taiwan_media_reviews(movie_title: str):
-    """優先讀取 SQLite 快取，若無則即時啟動雙站爬蟲並寫入資料庫"""
-    conn = sqlite3.connect(DB_PATH)
-    c = conn.cursor()
-    c.execute(
+    cached = db_fetchall(
         "SELECT source, title, snippet, url FROM review_cache WHERE movie_title = ?",
         (movie_title,),
     )
-    cached = c.fetchall()
     if cached:
-        conn.close()
         return [
             {"source": r[0], "title": r[1], "snippet": r[2], "url": r[3]}
             for r in cached
@@ -525,7 +921,7 @@ def get_taiwan_media_reviews(movie_title: str):
     crawled = crawl_agentm_reviews(movie_title) + crawl_cheercuu_reviews(movie_title)
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M")
     for item in crawled:
-        c.execute(
+        db_execute(
             """
             INSERT INTO review_cache (movie_title, source, title, snippet, url, created_at)
             VALUES (?, ?, ?, ?, ?, ?)
@@ -539,13 +935,11 @@ def get_taiwan_media_reviews(movie_title: str):
                 now_str,
             ),
         )
-    conn.commit()
-    conn.close()
     return crawled
 
 
 # ==========================================
-# 4. TMDB API 資料擷取、票房換算與熱映判定
+# 6. TMDB API 資料擷取與格式化
 # ==========================================
 def tmdb_get(endpoint: str, params=None):
     if not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY:
@@ -563,19 +957,17 @@ def tmdb_get(endpoint: str, params=None):
 
 
 def format_watcher_count(vote_count: int) -> str:
-    """將全球觀看評價人數轉換為簡潔中文顯示格式"""
     if vote_count >= 10000:
-        return f"{vote_count / 10000:.1f}萬人觀看"
+        return f"{vote_count / 10000:.1f}萬人評價"
     if vote_count > 0:
-        return f"{vote_count:,}人觀看"
+        return f"{vote_count:,}人評價"
     return "新片熱映中"
 
 
 def format_box_office_usd(amount: int) -> str:
-    """將美元票房或預算轉換為易讀的美元與新台幣換算字串"""
     if not amount or amount <= 0:
         return "統計更新中"
-    ntd_billion = (amount * 32) / 100_000_000  # 以 1 USD ≈ 32 TWD 換算新台幣億
+    ntd_billion = (amount * 32) / 100_000_000
     if amount >= 100_000_000:
         usd_str = f"US${amount / 100_000_000:.2f} 億"
     elif amount >= 10_000:
@@ -589,8 +981,21 @@ def format_box_office_usd(amount: int) -> str:
     return f"{usd_str}（約 NT${ntd_million:,.0f} 萬元）"
 
 
-def format_movies(raw_list, only_released=True):
-    """格式化電影資料，並過濾掉尚未正式上映的電影"""
+def match_tfai_label(title: str, tfai_map: dict) -> str:
+    if not tfai_map or not title:
+        return ""
+    nt = normalize_movie_title(title)
+    if not nt:
+        return ""
+    if nt in tfai_map:
+        return tfai_map[nt]
+    for k, label in tfai_map.items():
+        if k and (nt in k or k in nt):
+            return label
+    return ""
+
+
+def format_movies(raw_list, only_released=True, is_theater=False, tfai_map=None):
     today_str = date.today().isoformat()
     cleaned = []
     seen_ids = set()
@@ -604,11 +1009,13 @@ def format_movies(raw_list, only_released=True):
             if not rel_date or rel_date > today_str:
                 continue
         seen_ids.add(mid)
+        title = m.get("title") or m.get("original_title", "未命名電影")
         vote_count = int(m.get("vote_count") or 0)
+        tfai_label = match_tfai_label(title, tfai_map) if tfai_map else ""
         cleaned.append(
             {
                 "id": mid,
-                "title": m.get("title") or m.get("original_title", "未命名電影"),
+                "title": title,
                 "overview": m.get("overview")
                 or "暫無中文劇情簡介，點擊查看詳細影評與串流資訊。",
                 "poster": f"{IMG_BASE}{poster}",
@@ -620,15 +1027,16 @@ def format_movies(raw_list, only_released=True):
                 "rating": round(float(m.get("vote_average", 0)), 1),
                 "vote_count": vote_count,
                 "watchers_label": format_watcher_count(vote_count),
+                "tfai_tickets_label": tfai_label,
                 "release_date": rel_date or "上映日期未知",
                 "year": rel_date[:4] if len(rel_date) >= 4 else "",
+                "is_theater": is_theater,
             }
         )
     return cleaned
 
 
 def get_genres():
-    """取得電影類型並強制轉換為台灣繁體中文"""
     data = tmdb_get("/genre/movie/list")
     raw_genres = data.get("genres", [])
     if not raw_genres:
@@ -644,14 +1052,13 @@ def get_genres():
 
 def get_home_data():
     today_str = date.today().isoformat()
+    tfai_map = get_tfai_lookup_map()
 
-    # 1. 台灣院線現正熱映（嚴格過濾未上映）
     now_playing_raw = tmdb_get(
         "/movie/now_playing", {"region": "TW", "page": 1}
     ).get("results", [])
-    now_playing = format_movies(now_playing_raw, only_released=True)
+    now_playing = format_movies(now_playing_raw, only_released=True, is_theater=True, tfai_map=tfai_map)
 
-    # 2. 台灣合法串流平台熱門電影（已上映且在台灣串流上架）
     streaming_raw = tmdb_get(
         "/discover/movie",
         {
@@ -662,9 +1069,8 @@ def get_home_data():
             "page": 1,
         },
     ).get("results", [])
-    streaming_movies = format_movies(streaming_raw, only_released=True)
+    streaming_movies = format_movies(streaming_raw, only_released=True, is_theater=False, tfai_map=tfai_map)
 
-    # 3. 影迷高分口碑精選（已上映且評分人數充足）
     top_rated_raw = tmdb_get(
         "/discover/movie",
         {
@@ -675,7 +1081,7 @@ def get_home_data():
             "page": 1,
         },
     ).get("results", [])
-    top_rated = format_movies(top_rated_raw, only_released=True)
+    top_rated = format_movies(top_rated_raw, only_released=True, is_theater=False, tfai_map=tfai_map)
 
     hero = (
         now_playing[0]
@@ -688,7 +1094,7 @@ def get_home_data():
         sections.append(
             {
                 "title": "台灣院線現正熱映",
-                "subtitle": "同步全台戲院上映檔期 • 點進可查各地區購票",
+                "subtitle": "點擊海報下「立即購票」可直接進入線上訂票選位",
                 "movies": now_playing,
             }
         )
@@ -712,7 +1118,6 @@ def get_home_data():
 
 
 def get_trailer_key(movie_id: int):
-    """優先取得繁體中文官方 YouTube 預告片，若無則自動抓取英文官方預告片"""
     for lang in ("zh-TW", "en-US"):
         data = tmdb_get(f"/movie/{movie_id}/videos", {"language": lang})
         videos = data.get("results", [])
@@ -792,7 +1197,7 @@ def get_global_reviews(movie_id: int):
 
 
 # ==========================================
-# 5. Netflix 風格深色響應式前端介面
+# 7. Netflix 風格深色響應式前端介面
 # ==========================================
 HTML_TEMPLATE = """
 <!DOCTYPE html>
@@ -944,10 +1349,10 @@ HTML_TEMPLATE = """
     }
     .btn-netflix:hover { background-color: #f40612; color: #fff; }
     .btn-ticket {
-      background-color: rgba(245, 158, 11, 0.18);
-      color: #fbbf24;
-      font-weight: 700;
-      border: 1px solid rgba(245, 158, 11, 0.55);
+      background: linear-gradient(135deg, #f59e0b 0%, #d97706 100%);
+      color: #111111;
+      font-weight: 800;
+      border: none;
       border-radius: 8px;
       padding: 9px 16px;
       font-size: 0.9rem;
@@ -955,9 +1360,9 @@ HTML_TEMPLATE = """
       align-items: center;
       gap: 6px;
     }
-    .btn-ticket:hover { background-color: rgba(245, 158, 11, 0.32); color: #fff; }
+    .btn-ticket:hover { background: linear-gradient(135deg, #fbbf24 0%, #f59e0b 100%); color: #000; }
 
-    /* Netflix 橫向滑動海報牆（嚴格鎖定統一海報比例與寬高） */
+    /* Netflix 橫向滑動海報牆 */
     .row-section { margin-bottom: 26px; }
     .row-header { padding: 0 16px; margin-bottom: 10px; }
     .row-title { font-size: 1.15rem; font-weight: 800; margin: 0; }
@@ -981,7 +1386,7 @@ HTML_TEMPLATE = """
       scroll-snap-align: start;
       transition: transform 0.2s ease;
     }
-    .poster-card:active { transform: scale(0.96); }
+    .poster-card:active { transform: scale(0.97); }
     .poster-wrap {
       position: relative;
       width: 132px;
@@ -1038,6 +1443,27 @@ HTML_TEMPLATE = """
       text-overflow: ellipsis;
       margin-top: 1px;
     }
+    .movie-meta.tw-ticket {
+      color: #fbbf24;
+      font-weight: 600;
+    }
+    .btn-card-book {
+      display: block;
+      width: 100%;
+      text-align: center;
+      margin-top: 6px;
+      padding: 4px 0;
+      border-radius: 6px;
+      font-size: 0.74rem;
+      font-weight: 800;
+      background: rgba(245, 158, 11, 0.18);
+      color: #fbbf24;
+      border: 1px solid rgba(245, 158, 11, 0.5);
+    }
+    .btn-card-book:hover {
+      background: #f59e0b;
+      color: #111;
+    }
 
     /* 搜尋 / 分類 / 展開網格排列 */
     .movie-grid {
@@ -1067,8 +1493,8 @@ HTML_TEMPLATE = """
       margin: 0 16px 16px;
     }
     .ticket-box {
-      background: linear-gradient(145deg, rgba(245, 158, 11, 0.12) 0%, rgba(22, 22, 22, 0.98) 65%);
-      border: 1px solid rgba(245, 158, 11, 0.35);
+      background: linear-gradient(145deg, rgba(245, 158, 11, 0.14) 0%, rgba(22, 22, 22, 0.98) 65%);
+      border: 1px solid rgba(245, 158, 11, 0.42);
     }
     .trailer-container {
       position: relative;
@@ -1100,19 +1526,29 @@ HTML_TEMPLATE = """
       font-weight: 600;
       color: #e5e5e5;
     }
-    .finance-grid {
+    .metrics-grid {
       display: grid;
-      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      grid-template-columns: repeat(auto-fit, minmax(155px, 1fr));
       gap: 10px;
     }
-    .finance-card {
+    .metric-card {
       background: rgba(255,255,255,0.04);
       border: 1px solid rgba(255,255,255,0.08);
       border-radius: 10px;
-      padding: 10px 12px;
+      padding: 11px 12px;
+    }
+    .metric-card.highlight-tw {
+      border-color: rgba(245, 158, 11, 0.45);
+      background: rgba(245, 158, 11, 0.08);
+    }
+    .metric-card.highlight-imdb {
+      border-color: rgba(250, 204, 21, 0.35);
+    }
+    .metric-card.highlight-yt {
+      border-color: rgba(239, 68, 68, 0.35);
     }
     .finance-label {
-      font-size: 0.74rem;
+      font-size: 0.73rem;
       color: var(--text-muted);
       margin-bottom: 3px;
     }
@@ -1120,6 +1556,11 @@ HTML_TEMPLATE = """
       font-size: 0.88rem;
       font-weight: 700;
       color: #fbbf24;
+    }
+    .finance-sub {
+      font-size: 0.69rem;
+      color: #888;
+      margin-top: 2px;
     }
     .provider-chip {
       display: inline-flex;
@@ -1169,14 +1610,6 @@ HTML_TEMPLATE = """
       border-color: #f59e0b;
       font-weight: 800;
     }
-    .guide-step {
-      background: rgba(255,255,255,0.04);
-      border-radius: 8px;
-      padding: 8px 10px;
-      font-size: 0.78rem;
-      color: #d4d4d4;
-      border-left: 3px solid #f59e0b;
-    }
     .review-card {
       background: rgba(255,255,255,0.04);
       border-left: 3px solid var(--accent-red);
@@ -1185,6 +1618,24 @@ HTML_TEMPLATE = """
       margin-bottom: 10px;
     }
     .review-card.global { border-left-color: #38bdf8; }
+
+    /* 自動複製片名提示條 */
+    .copy-toast {
+      position: fixed;
+      top: 66px;
+      left: 50%;
+      transform: translateX(-50%);
+      z-index: 2000;
+      background: rgba(245, 158, 11, 0.96);
+      color: #111;
+      font-weight: 800;
+      font-size: 0.82rem;
+      padding: 8px 16px;
+      border-radius: 999px;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.65);
+      display: none;
+      white-space: nowrap;
+    }
 
     /* 底部懸浮毛玻璃導覽列 */
     .bottom-nav {
@@ -1218,6 +1669,8 @@ HTML_TEMPLATE = """
 </head>
 <body>
 
+  <div id="copyToast" class="copy-toast"></div>
+
   <!-- 頂部搜尋與品牌列 -->
   <header class="top-header">
     <div class="d-flex align-items-center gap-2">
@@ -1237,7 +1690,7 @@ HTML_TEMPLATE = """
 
   {% if api_key_missing %}
   <div class="alert alert-danger mx-3 mt-3" role="alert">
-    <strong>尚未設定 TMDB API Key：</strong>請在 Render 的 <code>Environment Variables</code> 設定 <code>TMDB_API_KEY</code>，或於 <code>app.py</code> 第 17 行填入你的金鑰。
+    <strong>尚未設定 TMDB API Key：</strong>請在 Render 的 <code>Environment Variables</code> 設定 <code>TMDB_API_KEY</code>。
   </div>
   {% endif %}
 
@@ -1258,15 +1711,24 @@ HTML_TEMPLATE = """
     {% if hero %}
     <section class="hero-banner" style="background-image: url('{{ hero.backdrop }}');">
       <div class="hero-overlay">
-        <span class="hero-tag">院線熱映焦點 • {{ hero.release_date }} • {{ hero.watchers_label }}</span>
+        <span class="hero-tag">
+          院線熱映焦點 • {{ hero.release_date }} • {% if hero.tfai_tickets_label %}🇹🇼 {{ hero.tfai_tickets_label }}{% else %}{{ hero.watchers_label }}{% endif %}
+        </span>
         <h1 class="hero-title">{{ hero.title }}</h1>
         <p class="hero-overview">{{ hero.overview }}</p>
         <div class="d-flex flex-wrap gap-2">
-          <a href="/movie/{{ hero.id }}#ticketing" class="btn-ticket">
-            🎟️ 各地區購票與場次
+          <a
+            href="/book/{{ hero.id }}?chain=ezding&title={{ hero.title }}"
+            target="_blank"
+            rel="noopener"
+            data-title="{{ hero.title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="btn-ticket"
+          >
+            🎟️ 立即線上購票 ↗
           </a>
           <a href="/movie/{{ hero.id }}" class="btn-netflix">
-            ▶ 票房、口碑與串流
+            ▶ 購票人次、預告與影評
           </a>
         </div>
       </div>
@@ -1281,14 +1743,32 @@ HTML_TEMPLATE = """
       </div>
       <div class="carousel-row">
         {% for m in sec.movies %}
-        <a href="/movie/{{ m.id }}" class="poster-card">
-          <div class="poster-wrap">
-            <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
-            <span class="rating-pill">★ {{ m.rating }}</span>
-          </div>
-          <div class="movie-name">{{ m.title }}</div>
-          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
-        </a>
+        <div class="poster-card">
+          <a href="/movie/{{ m.id }}">
+            <div class="poster-wrap">
+              <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+              <span class="rating-pill">★ {{ m.rating }}</span>
+            </div>
+            <div class="movie-name">{{ m.title }}</div>
+            {% if m.tfai_tickets_label %}
+              <div class="movie-meta tw-ticket">🇹🇼 {{ m.tfai_tickets_label }}</div>
+            {% else %}
+              <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
+            {% endif %}
+          </a>
+          {% if m.is_theater %}
+          <a
+            href="/book/{{ m.id }}?chain=ezding&title={{ m.title }}"
+            target="_blank"
+            rel="noopener"
+            data-title="{{ m.title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="btn-card-book"
+          >
+            🎟️ 立即購票 ↗
+          </a>
+          {% endif %}
+        </div>
         {% endfor %}
       </div>
     </section>
@@ -1312,7 +1792,11 @@ HTML_TEMPLATE = """
           <span class="rating-pill">★ {{ m.rating }}</span>
         </div>
         <div class="movie-name">{{ m.title }}</div>
-        <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
+        {% if m.tfai_tickets_label %}
+          <div class="movie-meta tw-ticket">🇹🇼 {{ m.tfai_tickets_label }}</div>
+        {% else %}
+          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
+        {% endif %}
       </a>
       {% endfor %}
     </div>
@@ -1327,22 +1811,30 @@ HTML_TEMPLATE = """
     {% if theater_hero %}
     <section class="hero-banner" style="background-image: url('{{ theater_hero.backdrop }}');">
       <div class="hero-overlay">
-        <span class="hero-tag">開眼院線即時榜首 • {{ theater_hero.release_date }} • {{ theater_hero.watchers_label }}</span>
+        <span class="hero-tag">
+          開眼院線即時榜首 • {{ theater_hero.release_date }} • {% if theater_hero.tfai_tickets_label %}🇹🇼 {{ theater_hero.tfai_tickets_label }}{% else %}{{ theater_hero.watchers_label }}{% endif %}
+        </span>
         <h1 class="hero-title">{{ theater_hero.title }}</h1>
         <p class="hero-overview">{{ theater_hero.overview }}</p>
         <div class="d-flex flex-wrap gap-2">
-          <a href="/movie/{{ theater_hero.id }}#ticketing" class="btn-ticket">
-            🎟️ 各地區購票與場次
+          <a
+            href="/book/{{ theater_hero.id }}?chain=ezding&title={{ theater_hero.title }}"
+            target="_blank"
+            rel="noopener"
+            data-title="{{ theater_hero.title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="btn-ticket"
+          >
+            🎟️ 立即線上購票 ↗
           </a>
           <a href="/movie/{{ theater_hero.id }}" class="btn-netflix">
-            ▶ 票房、口碑與串流
+            ▶ 台灣購票人次、預告與票房
           </a>
         </div>
       </div>
     </section>
     {% endif %}
 
-    <!-- 開眼電影網台灣院線即時榜海報牆 -->
     <section class="row-section">
       <div class="row-header d-flex justify-content-between align-items-end flex-wrap gap-2">
         <div>
@@ -1350,7 +1842,7 @@ HTML_TEMPLATE = """
             <h2 class="row-title">開眼電影網 • 台灣院線即時榜</h2>
             <span class="badge bg-danger bg-opacity-75">{{ theater_source }}</span>
           </div>
-          <p class="row-subtitle">點擊海報直接查看預告片、票房與各地區購票 • 共 {{ theater_movies|length }} 部</p>
+          <p class="row-subtitle">點「立即購票」直達線上訂票，點海報看台灣真實觀影人次 • 共 {{ theater_movies|length }} 部</p>
         </div>
         {% if theater_movies %}
         <button
@@ -1367,15 +1859,31 @@ HTML_TEMPLATE = """
       {% if theater_movies %}
       <div id="theaterMoviesContainer" class="carousel-row">
         {% for m in theater_movies %}
-        <a href="/movie/{{ m.id }}" class="poster-card">
-          <div class="poster-wrap">
-            <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
-            <span class="rank-pill">TOP {{ loop.index }}</span>
-            <span class="rating-pill">★ {{ m.rating }}</span>
-          </div>
-          <div class="movie-name">{{ m.title }}</div>
-          <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
-        </a>
+        <div class="poster-card">
+          <a href="/movie/{{ m.id }}">
+            <div class="poster-wrap">
+              <img src="{{ m.poster }}" alt="{{ m.title }}" loading="lazy">
+              <span class="rank-pill">TOP {{ loop.index }}</span>
+              <span class="rating-pill">★ {{ m.rating }}</span>
+            </div>
+            <div class="movie-name">{{ m.title }}</div>
+            {% if m.tfai_tickets_label %}
+              <div class="movie-meta tw-ticket">🇹🇼 {{ m.tfai_tickets_label }}</div>
+            {% else %}
+              <div class="movie-meta">{{ m.year or m.release_date }} • 👥 {{ m.watchers_label }}</div>
+            {% endif %}
+          </a>
+          <a
+            href="/book/{{ m.id }}?chain=ezding&title={{ m.title }}"
+            target="_blank"
+            rel="noopener"
+            data-title="{{ m.title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="btn-card-book"
+          >
+            🎟️ 立即購票 ↗
+          </a>
+        </div>
         {% endfor %}
       </div>
       {% else %}
@@ -1386,22 +1894,39 @@ HTML_TEMPLATE = """
 
       {% if unmatched_titles %}
       <div class="px-3 mt-2">
-        <div class="small text-secondary mb-1">其他院線上映新片（點擊搜尋）：</div>
+        <div class="small text-secondary mb-1">其他院線上映新片（點擊直接訂票）：</div>
         <div class="d-flex flex-wrap gap-2">
           {% for title in unmatched_titles %}
-          <a href="/?q={{ title }}" class="genre-pill">🎬 {{ title }}</a>
+          <a
+            href="/book/0?chain=ezding&title={{ title }}"
+            target="_blank"
+            rel="noopener"
+            data-title="{{ title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="genre-pill"
+          >
+            🎟️ {{ title }} ↗
+          </a>
           {% endfor %}
         </div>
       </div>
       {% endif %}
     </section>
 
-    <!-- 本站熱門觀看排行（同首頁海報牆風格） -->
+    <!-- 本站熱門觀看排行 -->
     {% if top_viewed %}
     <section class="row-section">
-      <div class="row-header">
-        <h2 class="row-title">本站熱門觀看排行</h2>
-        <p class="row-subtitle">SQLite 資料庫即時累計點閱統計</p>
+      <div class="row-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div>
+          <h2 class="row-title">本站熱門觀看排行</h2>
+          <p class="row-subtitle">
+            {% if use_postgres %}
+              🟢 雲端 PostgreSQL 永久資料庫即時統計（重啟不歸零）
+            {% else %}
+              🟡 本地 SQLite 資料庫統計（設定 DATABASE_URL 可升級永久保存）
+            {% endif %}
+          </p>
+        </div>
       </div>
       <div class="carousel-row">
         {% for item in top_viewed %}
@@ -1424,30 +1949,23 @@ HTML_TEMPLATE = """
     </section>
     {% endif %}
 
-    <!-- 全台各縣市即時場次與線上訂票入口 -->
+    <!-- 各大連鎖影城一鍵直達訂票入口 -->
     <div class="detail-box ticket-box">
-      <h3 class="row-title mb-1">全台各縣市即時場次與線上訂票入口</h3>
-      <p class="row-subtitle mb-3">依所在地區快速查詢當地戲院放映時刻表</p>
-      <div class="d-flex flex-wrap gap-2 mb-3">
-        {% for reg in regional_ticketing %}
-        <a href="{{ reg.atmovies_url }}" target="_blank" rel="noopener" class="provider-chip">
-          📍 {{ reg.name }}時刻表 ↗
-        </a>
-        {% endfor %}
-      </div>
-      <div class="small text-secondary">
-        通用快速訂票平台：
-        <a href="https://www.ezding.com.tw/" target="_blank" rel="noopener" class="text-warning fw-bold">ez訂跨影城選位 ↗</a> ｜
-        <a href="https://www.vscinemas.com.tw/vsTicketing/ticketing/ticket.aspx" target="_blank" rel="noopener" class="text-light">威秀影城 ↗</a> ｜
-        <a href="https://www.showtimes.com.tw/" target="_blank" rel="noopener" class="text-light">秀泰影城 ↗</a> ｜
-        <a href="https://www.ambassador.com.tw/" target="_blank" rel="noopener" class="text-light">國賓影城 ↗</a> ｜
-        <a href="https://www.skcinemas.com/" target="_blank" rel="noopener" class="text-light">新光影城 ↗</a>
+      <h3 class="row-title mb-1">全台連鎖影城 • 一鍵直達線上訂票</h3>
+      <p class="row-subtitle mb-3">點選影城系統即可直接進入選片與劃位頁面</p>
+      <div class="d-flex flex-wrap gap-2">
+        <a href="/book/0?chain=ezding" target="_blank" rel="noopener" class="btn-ticket">🎟️ ez訂 跨影城直接購票 ↗</a>
+        <a href="/book/0?chain=vieshow" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm fw-bold">威秀影城直接購票 ↗</a>
+        <a href="/book/0?chain=showtime" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm fw-bold">秀泰影城直接購票 ↗</a>
+        <a href="/book/0?chain=ambassador" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm fw-bold">國賓影城直接購票 ↗</a>
+        <a href="/book/0?chain=skcinemas" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm fw-bold">新光影城直接購票 ↗</a>
+        <a href="/book/0?chain=miramar" target="_blank" rel="noopener" class="btn btn-outline-light btn-sm">美麗華影城購票 ↗</a>
       </div>
     </div>
 
     <!-- 最近搜尋紀錄 -->
     <div class="detail-box">
-      <h3 class="row-title mb-2">最近搜尋紀錄（SQLite 資料庫）</h3>
+      <h3 class="row-title mb-2">最近搜尋紀錄</h3>
       {% if recent_searches %}
         <div class="d-flex flex-wrap gap-2">
           {% for kw in recent_searches %}
@@ -1478,7 +1996,7 @@ HTML_TEMPLATE = """
       }
     </script>
 
-  <!-- ==================== 4. 電影詳情、預告片、票房、地區購票與影評頁 ==================== -->
+  <!-- ==================== 4. 電影詳情、多維度精準人數、購票與影評頁 ==================== -->
   {% elif page == 'detail' and movie %}
     <section class="hero-banner mt-2" style="background-image: url('{{ movie.backdrop }}'); min-height: 290px;">
       <div class="hero-overlay">
@@ -1491,13 +2009,28 @@ HTML_TEMPLATE = """
           上映日期：{{ movie.release_date }} ｜ 片長：{{ movie.runtime }} 分鐘 ｜ TMDB 評分：★ {{ movie.rating }}
         </div>
         <div class="d-flex flex-wrap gap-2 mb-3">
-          <span class="stat-badge">👥 全球 {{ movie.vote_count_str }} 人觀看評價</span>
+          {% if tfai_stats %}
+            <span class="stat-badge border-warning text-warning">🇹🇼 全台真實購票 {{ tfai_stats.tickets_str }}</span>
+          {% endif %}
+          {% if ext_metrics.imdb_votes %}
+            <span class="stat-badge">⭐ IMDb {{ ext_metrics.imdb_rating }}（{{ ext_metrics.imdb_votes }}）</span>
+          {% endif %}
+          {% if ext_metrics.yt_views %}
+            <span class="stat-badge">▶️ 官方預告 {{ ext_metrics.yt_views }}</span>
+          {% endif %}
           <span class="stat-badge">👁️ 本站累計 {{ local_views }} 人觀看</span>
         </div>
         <div class="d-flex flex-wrap gap-2">
           {% if is_now_playing %}
-          <a href="#ticketing" class="btn-ticket">
-            🎟️ 地區購票與場次引導
+          <a
+            href="/book/{{ movie.id }}?chain=ezding&title={{ movie.title }}"
+            target="_blank"
+            rel="noopener"
+            data-title="{{ movie.title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="btn-ticket"
+          >
+            🎟️ 立即線上購票 ↗
           </a>
           {% endif %}
           <a href="{{ gimy_url }}" target="_blank" rel="noopener" class="btn-netflix">
@@ -1507,43 +2040,86 @@ HTML_TEMPLATE = """
       </div>
     </section>
 
-    <!-- 全球票房與製作成本卡片 -->
+    <!-- 多來源精準觀影人次與熱度儀表板 -->
     <div class="detail-box">
-      <div class="d-flex justify-content-between align-items-center mb-2">
-        <h2 class="row-title mb-0">全球票房與製作規模（TMDB 統計）</h2>
-        {% if movie.roi_label %}
-          <span class="badge bg-success bg-opacity-75">票房回收 {{ movie.roi_label }}</span>
-        {% endif %}
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-2">
+        <h2 class="row-title mb-0">多來源精準觀影人次與熱度統計</h2>
+        <span class="badge {% if use_postgres %}bg-success{% else %}bg-secondary{% endif %} bg-opacity-75">
+          {% if use_postgres %}雲端永久資料庫{% else %}本地 SQLite 模式{% endif %}
+        </span>
       </div>
-      <div class="finance-grid">
-        <div class="finance-card">
-          <div class="finance-label">全球累計票房（Box Office）</div>
-          <div class="finance-val">{{ movie.revenue_str }}</div>
+      <div class="metrics-grid">
+        <div class="metric-card highlight-tw">
+          <div class="finance-label">🇹🇼 台灣真實院線購票人次</div>
+          {% if tfai_stats %}
+            <div class="finance-val">{{ tfai_stats.tickets_str }}</div>
+            <div class="finance-sub">資料來源：國家電影及視聽文化中心（TFAI）</div>
+          {% else %}
+            <div class="finance-val text-secondary" style="font-size: 0.82rem;">非近期台灣院線週報片單</div>
+            <div class="finance-sub">來源：國家電影及視聽文化中心（TFAI）</div>
+          {% endif %}
         </div>
-        <div class="finance-card">
-          <div class="finance-label">電影製作預算（Budget）</div>
-          <div class="finance-val text-light">{{ movie.budget_str }}</div>
+
+        <div class="metric-card highlight-imdb">
+          <div class="finance-label">⭐ IMDb 全球觀眾評分人數</div>
+          {% if ext_metrics.imdb_votes %}
+            <div class="finance-val text-warning">★ {{ ext_metrics.imdb_rating }} / {{ ext_metrics.imdb_votes }}</div>
+            <div class="finance-sub">全球最大電影資料庫即時統計</div>
+          {% else %}
+            <div class="finance-val text-light" style="font-size: 0.82rem;">TMDB 全球 {{ movie.vote_count_str }} 人</div>
+            <div class="finance-sub">
+              {% if movie.imdb_id %}
+                <a href="https://www.imdb.com/title/{{ movie.imdb_id }}/" target="_blank" rel="noopener" class="text-info">前往 IMDb 查看百萬級評分 ↗</a>
+              {% else %}
+                設定 OMDB_API_KEY 可自動顯示 IMDb 人數
+              {% endif %}
+            </div>
+          {% endif %}
+        </div>
+
+        <div class="metric-card highlight-yt">
+          <div class="finance-label">▶️ 官方預告片真實觀看次數</div>
+          {% if ext_metrics.yt_views %}
+            <div class="finance-val text-danger">{{ ext_metrics.yt_views }}</div>
+            <div class="finance-sub">YouTube Data API v3 官方統計{% if ext_metrics.yt_likes %} • {{ ext_metrics.yt_likes }}{% endif %}</div>
+          {% else %}
+            <div class="finance-val text-light" style="font-size: 0.82rem;">{% if trailer_key %}已串接官方 HD 預告片{% else %}暫無官方預告片源{% endif %}</div>
+            <div class="finance-sub">設定 YOUTUBE_API_KEY 可顯示精準觀看次數</div>
+          {% endif %}
+        </div>
+
+        <div class="metric-card">
+          <div class="finance-label">👁️ 本站累計觀看人數</div>
+          <div class="finance-val text-info">{{ local_views }} 人次</div>
+          <div class="finance-sub">
+            {% if use_postgres %}PostgreSQL 雲端永久累計{% else %}SQLite 本機資料庫統計{% endif %}
+          </div>
         </div>
       </div>
     </div>
 
-    <!-- 現正熱映地區購票資訊與引導 -->
+    <!-- 一鍵直達購票專區 -->
     <div id="ticketing" class="detail-box {% if is_now_playing %}ticket-box{% endif %}">
       <div class="d-flex justify-content-between align-items-center flex-wrap gap-2 mb-1">
         <h2 class="row-title mb-0">
-          {% if is_now_playing %}🎟️ 現正熱映 • 台灣各地區購票資訊與引導{% else %}🎟️ 台灣院線上映狀態與地區查詢{% endif %}
+          {% if is_now_playing %}🎟️ 選擇地區與影城 • 點按鈕直接進入訂票{% else %}🎟️ 台灣院線上映狀態{% endif %}
         </h2>
         {% if is_now_playing %}
-          <span class="badge bg-warning text-dark">院線熱映中</span>
-        {% else %}
-          <span class="badge bg-secondary">非首輪院線檔期</span>
+          <button
+            type="button"
+            data-title="{{ movie.title }}"
+            onclick="copyMovieTitle(this.dataset.title)"
+            class="btn btn-outline-warning btn-sm py-0 px-2"
+            style="font-size: 0.76rem;"
+          >
+            📋 複製片名
+          </button>
         {% endif %}
       </div>
 
       {% if is_now_playing %}
-        <p class="row-subtitle mb-2">請點選您所在的縣市，查看合作影城、票價參考並一鍵前往訂票：</p>
+        <p class="row-subtitle mb-2">點選縣市後，直接點擊下方任一影城按鈕即可進入線上購票（同時自動複製片名）：</p>
 
-        <!-- 地區切換按鈕列 -->
         <div class="region-tabs mb-2" id="regionTabs">
           {% for reg in regional_ticketing %}
           <button
@@ -1557,8 +2133,7 @@ HTML_TEMPLATE = """
           {% endfor %}
         </div>
 
-        <!-- 動態顯示選定地區的影城與購票連結 -->
-        <div class="bg-dark bg-opacity-75 border border-secondary border-opacity-50 rounded-3 p-3 mb-3">
+        <div class="bg-dark bg-opacity-75 border border-secondary border-opacity-50 rounded-3 p-3">
           <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-2">
             <span class="fw-bold text-warning" id="regTitle">台北市 主要上映影城</span>
             <span class="small text-light" id="regPrice">一般廳全票約 NT$330 – 400</span>
@@ -1568,43 +2143,52 @@ HTML_TEMPLATE = """
 
           <div class="d-flex flex-wrap gap-2" id="regLinks"></div>
         </div>
-
-        <!-- 購票三步驟引導 -->
-        <div class="row g-2">
-          <div class="col-12 col-md-4">
-            <div class="guide-step h-100">
-              <strong class="text-warning">步驟 1：查詢場次與廳別</strong><br>
-              點選上方地區「查詢本片即時時刻表」，確認 2D、IMAX 或杜比影院場次。
-            </div>
-          </div>
-          <div class="col-12 col-md-4">
-            <div class="guide-step h-100">
-              <strong class="text-warning">步驟 2：線上劃位與折抵</strong><br>
-              透過影城官網或「ez訂」線上選位，可搭配信用卡優惠或會員紅利折抵。
-            </div>
-          </div>
-          <div class="col-12 col-md-4">
-            <div class="guide-step h-100">
-              <strong class="text-warning">步驟 3：電子票券快速入場</strong><br>
-              憑手機 QR Code 直接驗票入場，或於開演前 30～40 分鐘至現場取票機領票。
-            </div>
-          </div>
-        </div>
       {% else %}
         <p class="small text-secondary mb-2">
           本片目前非台灣首輪院線熱映檔期（可能已下檔或改於串流平台上架），建議直接查看下方「合法串流觀看管道」。
         </p>
-        <a href="https://www.atmovies.com.tw/showtime/" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm">
+        <a href="/book/0?chain=atmovies" target="_blank" rel="noopener" class="btn btn-outline-warning btn-sm">
           查詢全台二輪與特映時刻表 ↗
         </a>
       {% endif %}
     </div>
 
-    <!-- 官方預告片播放器（YouTube 內嵌串流） -->
+    <!-- 台灣官方票房與全球製作規模卡片 -->
     <div class="detail-box">
       <div class="d-flex justify-content-between align-items-center mb-2">
+        <h2 class="row-title mb-0">台灣與全球票房統計</h2>
+        {% if movie.roi_label %}
+          <span class="badge bg-success bg-opacity-75">全球票房回收 {{ movie.roi_label }}</span>
+        {% endif %}
+      </div>
+      <div class="metrics-grid">
+        {% if tfai_stats %}
+        <div class="metric-card highlight-tw">
+          <div class="finance-label">🇹🇼 台灣累計真實票房（TFAI）</div>
+          <div class="finance-val">{{ tfai_stats.box_office_twd_str }}</div>
+        </div>
+        {% endif %}
+        <div class="metric-card">
+          <div class="finance-label">全球累計票房（Box Office）</div>
+          <div class="finance-val">{{ movie.revenue_str }}</div>
+        </div>
+        <div class="metric-card">
+          <div class="finance-label">電影製作預算（Budget）</div>
+          <div class="finance-val text-light">{{ movie.budget_str }}</div>
+        </div>
+      </div>
+    </div>
+
+    <!-- 官方預告片播放器（YouTube 內嵌串流） -->
+    <div class="detail-box">
+      <div class="d-flex justify-content-between align-items-center flex-wrap gap-1 mb-2">
         <h2 class="row-title mb-0">官方預告片（YouTube 高畫質串流）</h2>
-        <span class="badge bg-secondary bg-opacity-50">HD</span>
+        <div class="d-flex align-items-center gap-1">
+          {% if ext_metrics.yt_views %}
+            <span class="badge bg-danger bg-opacity-75">▶️ {{ ext_metrics.yt_views }}</span>
+          {% endif %}
+          <span class="badge bg-secondary bg-opacity-50">HD</span>
+        </div>
       </div>
       {% if trailer_key %}
         <div class="trailer-container">
@@ -1776,6 +2360,7 @@ HTML_TEMPLATE = """
     {% if is_now_playing %}
     <script>
       const REGION_DATA = {{ regional_ticketing_json | safe }};
+      const MOVIE_ID = {{ movie.id }};
       const MOVIE_TITLE = {{ movie_title_json | safe }};
 
       function selectTicketRegion(regionKey) {
@@ -1790,16 +2375,18 @@ HTML_TEMPLATE = """
         document.getElementById('regPrice').textContent = reg.price_range;
         document.getElementById('regCinemas').innerHTML =
           '<strong>代表影城據點：</strong>' + reg.cinemas.join('、');
-        document.getElementById('regTip').innerHTML = '💡 <strong>購票提示：</strong>' + reg.tip;
+        document.getElementById('regTip').innerHTML = '💡 ' + reg.tip;
 
-        const liveShowtimeQuery = encodeURIComponent(MOVIE_TITLE + ' ' + reg.name + ' 電影時刻表 訂票');
-        let linksHtml =
-          `<a href="https://www.google.com/search?q=${liveShowtimeQuery}" target="_blank" rel="noopener" class="btn btn-warning btn-sm fw-bold">🔍 查詢「${MOVIE_TITLE}」${reg.name}即時場次 ↗</a>` +
-          `<a href="${reg.atmovies_url}" target="_blank" rel="noopener" class="btn btn-outline-light btn-sm">開眼${reg.name}時刻表 ↗</a>`;
-
-        reg.booking_links.forEach(link => {
-          linksHtml += `<a href="${link.url}" target="_blank" rel="noopener" class="btn btn-outline-secondary text-light btn-sm">${link.name} ↗</a>`;
+        const encodedTitle = encodeURIComponent(MOVIE_TITLE);
+        let linksHtml = '';
+        reg.chains.forEach((chain, idx) => {
+          const btnClass = idx === 0
+            ? 'btn-ticket'
+            : 'btn btn-outline-warning btn-sm fw-bold';
+          const bookUrl = `/book/${MOVIE_ID}?chain=${chain.id}&title=${encodedTitle}`;
+          linksHtml += `<a href="${bookUrl}" target="_blank" rel="noopener" onclick="copyMovieTitle(MOVIE_TITLE)" class="${btnClass}">🎟️ ${chain.name} ↗</a>`;
         });
+        linksHtml += `<a href="${reg.atmovies_url}" target="_blank" rel="noopener" class="btn btn-outline-light btn-sm">開眼${reg.name}場次表 ↗</a>`;
         document.getElementById('regLinks').innerHTML = linksHtml;
       }
 
@@ -1826,14 +2413,53 @@ HTML_TEMPLATE = """
     </a>
   </nav>
 
+  <script>
+    function copyMovieTitle(title) {
+      if (!title) return;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(title).catch(() => {});
+      }
+      const toast = document.getElementById('copyToast');
+      if (toast) {
+        toast.textContent = '已自動複製片名「' + title + '」，進入訂票頁可直接選片！';
+        toast.style.display = 'block';
+        clearTimeout(window._copyToastTimer);
+        window._copyToastTimer = setTimeout(() => {
+          toast.style.display = 'none';
+        }, 3200);
+      }
+    }
+  </script>
+
 </body>
 </html>
 """
 
 
 # ==========================================
-# 6. Flask 路由設定
+# 8. Flask 路由設定
 # ==========================================
+@app.route("/book/<int:movie_id>")
+def direct_book(movie_id: int):
+    chain = request.args.get("chain", "ezding").strip().lower()
+    title = request.args.get("title", "").strip()
+
+    if not title and movie_id > 0:
+        data = tmdb_get(f"/movie/{movie_id}")
+        title = (data.get("title") or data.get("original_title") or "").strip()
+
+    if chain == "atmovies" and title:
+        _, _, title_links = crawl_atmovies_now_playing()
+        if title in title_links:
+            return redirect(title_links[title])
+        for k, link in title_links.items():
+            if title in k or k in title:
+                return redirect(link)
+
+    target_url = BOOKING_CHAIN_URLS.get(chain, BOOKING_CHAIN_URLS["ezding"])
+    return redirect(target_url)
+
+
 @app.route("/")
 def index():
     api_key_missing = not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY
@@ -1856,18 +2482,19 @@ def index():
             theater_movies=theater_movies,
             theater_source=theater_source,
             unmatched_titles=unmatched_titles,
-            regional_ticketing=TAIWAN_REGIONAL_TICKETING,
             top_viewed=top_viewed,
             recent_searches=recent_searches,
+            use_postgres=USE_POSTGRES,
             api_key_missing=api_key_missing,
         )
 
     if query:
         save_search_history(query)
+        tfai_map = get_tfai_lookup_map()
         raw = tmdb_get(
             "/search/movie", {"query": query, "include_adult": "false"}
         ).get("results", [])
-        grid_movies = format_movies(raw, only_released=False)
+        grid_movies = format_movies(raw, only_released=False, tfai_map=tfai_map)
         return render_template_string(
             HTML_TEMPLATE,
             page="search",
@@ -1875,11 +2502,13 @@ def index():
             selected_genre=None,
             query=query,
             grid_movies=grid_movies,
+            use_postgres=USE_POSTGRES,
             api_key_missing=api_key_missing,
         )
 
     if genre_id:
         today_str = date.today().isoformat()
+        tfai_map = get_tfai_lookup_map()
         raw = tmdb_get(
             "/discover/movie",
             {
@@ -1888,7 +2517,7 @@ def index():
                 "sort_by": "popularity.desc",
             },
         ).get("results", [])
-        grid_movies = format_movies(raw, only_released=True)
+        grid_movies = format_movies(raw, only_released=True, tfai_map=tfai_map)
         genre_name = next((g["name"] for g in genres if g["id"] == genre_id), "分類")
         return render_template_string(
             HTML_TEMPLATE,
@@ -1898,6 +2527,7 @@ def index():
             selected_genre_name=genre_name,
             query="",
             grid_movies=grid_movies,
+            use_postgres=USE_POSTGRES,
             api_key_missing=api_key_missing,
         )
 
@@ -1910,6 +2540,7 @@ def index():
         query="",
         hero=hero,
         sections=sections,
+        use_postgres=USE_POSTGRES,
         api_key_missing=api_key_missing,
     )
 
@@ -1917,7 +2548,7 @@ def index():
 @app.route("/movie/<int:movie_id>")
 def movie_detail(movie_id: int):
     api_key_missing = not TMDB_API_KEY or "請在這裡" in TMDB_API_KEY
-    data = tmdb_get(f"/movie/{movie_id}", {"append_to_response": "recommendations"})
+    data = tmdb_get(f"/movie/{movie_id}", {"append_to_response": "recommendations,external_ids"})
     if not data or not data.get("id"):
         return "找不到該電影資料", 404
 
@@ -1928,9 +2559,10 @@ def movie_detail(movie_id: int):
     budget = int(data.get("budget") or 0)
     rel_date = data.get("release_date") or ""
     poster_path = data.get("poster_path") or ""
+    imdb_id = (data.get("imdb_id") or data.get("external_ids", {}).get("imdb_id") or "").strip()
+
     local_views = record_movie_view(movie_id, title, poster_path)
 
-    # 判定是否為台灣院線現正熱映中（比對 TMDB 台灣現正熱映片單或上映 75 天內）
     now_playing_raw = tmdb_get("/movie/now_playing", {"region": "TW", "page": 1}).get("results", [])
     now_playing_ids = {m.get("id") for m in now_playing_raw if m.get("id")}
     is_recent_release = False
@@ -1949,6 +2581,7 @@ def movie_detail(movie_id: int):
 
     movie = {
         "id": data["id"],
+        "imdb_id": imdb_id,
         "title": title,
         "overview": data.get("overview") or "暫無中文劇情簡介。",
         "backdrop": (
@@ -1968,6 +2601,9 @@ def movie_detail(movie_id: int):
 
     trailer_key = get_trailer_key(movie_id)
     yt_search_url = f"https://www.youtube.com/results?search_query={quote(title + ' 預告片')}"
+    tfai_stats = get_tfai_movie_stats(title)
+    ext_metrics = get_external_audience_metrics(movie_id, imdb_id, trailer_key)
+
     providers = get_taiwan_providers(movie_id)
     tw_reviews = get_taiwan_media_reviews(title)
     global_reviews = get_global_reviews(movie_id)
@@ -1977,7 +2613,6 @@ def movie_detail(movie_id: int):
     else:
         gimy_url = f"https://www.google.com/search?q={quote(title + ' 劇迷 Gimy 線上看')}"
 
-    # 同系列電影
     collection_name = None
     collection_movies = []
     belongs = data.get("belongs_to_collection")
@@ -2003,9 +2638,11 @@ def movie_detail(movie_id: int):
         movie=movie,
         is_now_playing=is_now_playing,
         regional_ticketing=TAIWAN_REGIONAL_TICKETING,
-        regional_ticketing_json=json.dumps(TAIWAN_REGIONAL_TICKETING, ensure_ascii=False),
-        movie_title_json=json.dumps(title, ensure_ascii=False),
+        regional_ticketing_json=json.dumps(TAIWAN_REGIONAL_TICKETING, ensure_ascii=False).replace("</", "<\\/"),
+        movie_title_json=json.dumps(title, ensure_ascii=False).replace("</", "<\\/"),
         local_views=local_views,
+        tfai_stats=tfai_stats,
+        ext_metrics=ext_metrics,
         trailer_key=trailer_key,
         yt_search_url=yt_search_url,
         providers=providers,
@@ -2016,6 +2653,7 @@ def movie_detail(movie_id: int):
         collection_movies=collection_movies,
         recommendations=recommendations,
         score_percent=score_percent,
+        use_postgres=USE_POSTGRES,
         api_key_missing=api_key_missing,
     )
 
